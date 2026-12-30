@@ -2,6 +2,39 @@
 
 Firmware, wiring schematic, optical sensor transformations, and host C++17 verification tests for an Arduino Uno R3 meteorological station displaying real-time environmental telemetry on a 16x2 parallel character LCD.
 
+## Assembled Prototype and Live Operation
+
+Bench prototype running on a Wish Board WBP 306 breadboard, cycling every 10 seconds across four calibrated telemetry screens with instant screen-skipping via the onboard `RESET` button.
+
+<p align="center">
+  <img src="operation_photos/01_assembled_station_breadboard.jpg" alt="Assembled Arduino Uno R3 Meteorological Station on Breadboard" width="88%" />
+</p>
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="operation_photos/02_screen_1_lm35_temp_dewpoint.jpg" alt="View 1/4: LM35 Precision Temperature and Dew Point" width="100%" /><br />
+      <sub><b>View 1/4:</b> <code>LM35</code> temperature (<code>23.4 °C</code>) and dew point (<code>14.7 °C</code>)</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="operation_photos/03_screen_2_dht11_humidity_feel.jpg" alt="View 2/4: DHT11 Relative Humidity and Heat Index" width="100%" /><br />
+      <sub><b>View 2/4:</b> <code>DHT11-2</code> humidity (<code>58%</code>), ambient temp, and heat index (<code>23.3 °C</code>)</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="operation_photos/04_screen_3_ldr_visible_light_lux.jpg" alt="View 3/4: CdS Photoresistor Illuminance in Lux" width="100%" /><br />
+      <sub><b>View 3/4:</b> Visible illuminance (<code>633 lx</code>, <code>91% CLOUDY</code>)</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="operation_photos/05_screen_4_lt1893_ir_irradiance.jpg" alt="View 4/4: LT1893 860nm Near-IR Irradiance" width="100%" /><br />
+      <sub><b>View 4/4:</b> <code>860 nm</code> near-IR irradiance (<code>2.85 W/m²</code>, <code>HIGH</code>)</sub>
+    </td>
+  </tr>
+</table>
+
+## Wiring Schematic
+
 ![Wiring Schematic](arduino_weather_station_wiring.png)
 
 ## Overview
@@ -22,14 +55,19 @@ arduino-meteorological-station/
 ├── weather_station/
 │   └── weather_station.ino              # Production Arduino Uno R3 firmware
 ├── arduino_weather_station_wiring.png   # Complete orthogonal wiring schematic
+├── operation_photos/                    # Live assembled breadboard & 4 LCD telemetry views
+│   ├── 01_assembled_station_breadboard.jpg
+│   ├── 02_screen_1_lm35_temp_dewpoint.jpg
+│   ├── 03_screen_2_dht11_humidity_feel.jpg
+│   ├── 04_screen_3_ldr_visible_light_lux.jpg
+│   └── 05_screen_4_lt1893_ir_irradiance.jpg
 ├── hardware_photos/                     # Reference photos of kit components & LCD PCB
 │   ├── 01_components_kit_overview.png
 │   ├── 02_photoresistor_ldr_closeup.png
 │   └── 03_lcd_TS1620A_17_pcb_back.png
 ├── tests/                               # Host C++17 simulation & 16x2 LCD boundary tests
 │   ├── certify_firmware.cpp
-│   ├── mock_arduino_env.hpp
-│   └── mock_inc/
+│   └── mock_arduino_env.hpp
 ├── .github/workflows/certify.yml        # Automated CI build & boundary check
 ├── .gitignore
 ├── LICENSE
@@ -54,14 +92,14 @@ arduino-meteorological-station/
 
 ## Hardware Orientation and Pinout
 
-1. **`TS1620A-17` Bottom Header**: Viewing the LCD from the front with pins along the bottom edge, **Pin 16 (`K`) is on the far LEFT and Pin 1 (`VSS`) is on the far RIGHT**. Never leave Pin `3` (`V0`) floating, or characters will remain invisible.
+1. **`TS1620A-17` 16-Pin Header**: Follow the `1` and `16` PCB silkscreen markings directly (`1` on the right and `16` on the left when pins sit along the bottom edge, or `1` on the left and `16` on the right when rotated 180° with pins along the top edge). Never leave Pin `3` (`V0`) floating, or characters will remain invisible.
 2. **`LT1893` Phototransistor**: The **shorter lead** on the **flat-rimmed side** of the lens is the **Collector (`+5V`)**. The **longer lead** is the **Emitter (`A2` + `10 kΩ` to `GND`)**.
 3. **`DHT11-2` Module**: Follow the PCB silkscreen strictly: `+` to `+5V`, `out` to `D7`, and `-` to `GND`.
 4. **`LM35` (`TO-92`)**: Facing the flat printed side with leads pointing downward, Left is `+5V`, Middle is `A0`, and Right is `GND`.
 
 | Subsystem | Component Pin / Lead | Arduino Uno / Rail | Notes |
 | :--- | :--- | :--- | :--- |
-| LCD Power & Ground | `1 (VSS)`, `5 (RW)`, `16 (K)` | `GND` | Pin `1` is far right on front view |
+| LCD Power & Ground | `1 (VSS)`, `5 (RW)`, `16 (K)` | `GND` | Match PCB `1` and `16` markings |
 | LCD Supply & LED+ | `2 (VDD)`, `15 (A)` | `+5V` | Onboard `R8 = 100 Ω` limits LED current |
 | LCD Contrast | `3 (V0)` | `10 kΩ` Pot wiper | Outer pot legs to `+5V` and `GND` |
 | LCD 4-Bit Bus | `4(RS)`, `6(E)`, `11(D4)`, `12(D5)`, `13(D6)`, `14(D7)` | `D12`, `D11`, `D5`, `D4`, `D3`, `D6` | Leave LCD Pins `7` to `10` open |
@@ -87,6 +125,7 @@ arduino-meteorological-station/
 To verify all 16x2 LCD string widths, `.noinit` warm-reset navigation, `D2` button debouncing, and fault/saturation edge cases on any desktop with `g++`:
 
 ```bash
+mkdir -p tests/mock_inc && touch tests/mock_inc/Arduino.h tests/mock_inc/LiquidCrystal.h tests/mock_inc/DHT.h
 g++ -std=c++17 -Wall -Wextra -Werror -Itests/mock_inc -Itests tests/certify_firmware.cpp -o /tmp/certify_firmware
 /tmp/certify_firmware
 ```

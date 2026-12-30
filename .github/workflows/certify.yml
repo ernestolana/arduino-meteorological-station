@@ -18,7 +18,7 @@ jobs:
         run: |
           arduino-cli core update-index
           arduino-cli core install arduino:avr
-          arduino-cli lib install "DHT sensor library" "Adafruit Unified Sensor"
+          arduino-cli lib install "LiquidCrystal" "DHT sensor library" "Adafruit Unified Sensor"
           arduino-cli compile --fqbn arduino:avr:uno --warnings all weather_station/weather_station.ino
 
       - name: Run C++17 EEPROM ring, reset-storm, and zero-dependency Python serial suite

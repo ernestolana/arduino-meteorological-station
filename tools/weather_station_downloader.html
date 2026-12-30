@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Arduino Meteorological Station v2.0 — AI Dataset Downloader</title>
+  <title>Arduino Meteorological Station v2.1 — AI Dataset Downloader</title>
   <script src="https://cdn.tailwindcss.com/3.4.17"></script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1"></script>
   <script src="https://unpkg.com/lucide@0.460.0/dist/umd/lucide.min.js"></script>
@@ -23,7 +23,7 @@
             <i data-lucide="cpu" class="w-5 h-5"></i>
           </span>
           <h1 class="text-xl sm:text-2xl font-semibold tracking-tight text-white">
-            Arduino Uno Meteorological Station <span class="text-sky-400">v2.0</span>
+            Arduino Uno Meteorological Station <span class="text-sky-400">v2.1</span>
           </h1>
           <span id="connBadge" class="ml-2 px-2.5 py-0.5 text-xs font-medium rounded-full bg-slate-800 text-slate-300 border border-slate-700">
             Offline / Preview Mode
@@ -442,6 +442,7 @@
       }
 
       const intervalS = parseInt(meta.interval_s || "300", 10);
+      const ageS = parseInt(meta.age_s || "0", 10);
       const ldrFixed = parseFloat(meta.ldr_fixed_ohms || "10000");
       const ldrR10 = parseFloat(meta.ldr_r10_ohms || "15000");
       const ldrGamma = parseFloat(meta.ldr_gamma || "0.65");
@@ -461,7 +462,7 @@
         const vccMv = parseInt(parts[7], 10);
 
         // Exact backward timestamp inference: t_k = T_download - (N - 1 - k) * interval_s
-        const sampleMs = anchorDate.getTime() - ((n - 1 - k) * intervalS * 1000);
+        const sampleMs = anchorDate.getTime() - ((ageS + (n - 1 - k) * intervalS) * 1000);
         const sampleDate = new Date(sampleMs);
         const secOfDay = sampleDate.getHours() * 3600 + sampleDate.getMinutes() * 60 + sampleDate.getSeconds();
         const angle = 2 * Math.PI * (secOfDay / 86400);

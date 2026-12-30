@@ -1,0 +1,28 @@
+name: Firmware & Data Logger Certification
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+
+jobs:
+  certify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile and run v2.0 EEPROM, CRC-16, and 16x2 LCD certification suite
+        run: |
+          mkdir -p tests/mock_inc
+          touch tests/mock_inc/Arduino.h tests/mock_inc/LiquidCrystal.h tests/mock_inc/DHT.h tests/mock_inc/EEPROM.h
+          g++ -std=c++17 -Wall -Wextra -Werror \
+            -Itests/mock_inc -Itests \
+            tests/certify_firmware.cpp -o /tmp/certify_firmware
+          /tmp/certify_firmware
+          python3 tools/download_weather_data.py --from-dump /tmp/sample_dump.txt --out-dir /tmp/ci_datasets
+      - name: Verify compilation with LM35 disabled (USE_LM35=0)
+        run: |
+          sed 's/#define USE_LM35 1/#define USE_LM35 0/' weather_station/weather_station.ino > /tmp/no_lm35.ino
+          g++ -std=c++17 -Wall -Wextra -Werror -fsyntax-only \
+            -include tests/mock_arduino_env.hpp -Itests/mock_inc \
+            -x c++ /tmp/no_lm35.ino

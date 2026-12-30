@@ -1,26 +1,27 @@
 #!/usr/bin/env python3
 """
-Arduino Uno R3 Meteorological Station v2.0 — Laptop Data Downloader & AI Dataset Builder
+Arduino Uno R3 Meteorological Station v2.1 — Zero-Dependency Data Downloader & AI Dataset Builder
 
-Connects to the Arduino Uno over USB Serial (or parses a saved serial dump), verifies
-every row's CRC-16/CCITT checksum, infers exact UTC/Local/Unix timestamps backward
-from (laptop_download_time, num_samples, sampling_interval_s), exports AI-ready
-datasets (.csv, .jsonl, _manifest.json, and optional .parquet), and clears the
-Arduino's non-volatile EEPROM memory only after disk write verification.
+Works out of the box on stock Python 3.x across Windows (COMx via built-in Win32 ctypes/winreg),
+Linux (/dev/ttyACM* via built-in POSIX termios), and macOS (/dev/cu.usbmodem* via termios)
+WITH ZERO THIRD-PARTY PIP PACKAGES REQUIRED (uses pyserial automatically if installed, and
+falls back transparently to native OS serial APIs when pyserial is absent).
 
-Usage:
-  python3 download_weather_data.py --clear              # Auto-detect USB port, download & clear
-  python3 download_weather_data.py --port COM3 --clear  # Explicit serial port
-  python3 download_weather_data.py --set-interval 600   # Configure 10-min (24 h) logging interval
-  python3 download_weather_data.py --serve              # Launch localhost:8765 Web Serial Studio
-  python3 download_weather_data.py --from-dump dump.txt # Parse an offline serial dump text file
+Usage on Windows / macOS / Linux:
+  python download_weather_data.py --clear               # Auto-detect COM7 / ttyACM0, download & clear
+  python download_weather_data.py --port COM7 --clear   # Explicit serial port
+  python download_weather_data.py --test-sample --clear # Force immediate sample, download & clear
+  python download_weather_data.py --set-interval 600    # Set 10-min (24 h) logging period
+  python download_weather_data.py --serve               # Launch localhost:8765 Web Serial Studio
 """
 
 from __future__ import annotations
 
 import argparse
 import csv
+import ctypes
 import datetime as dt
+import glob
 import hashlib
 import http.server
 import json
@@ -33,6 +34,382 @@ import webbrowser
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+
+# ============================================================================
+# ZERO-DEPENDENCY CROSS-PLATFORM SERIAL DRIVER (PySerial + Win32 + POSIX)
+# ============================================================================
+
+class NativeWindowsSerial:
+    """Pure Python stdlib Win32 serial driver via ctypes.windll.kernel32 (64-bit Python 3.13 safe)."""
+
+    GENERIC_READ = 0x80000000
+    GENERIC_WRITE = 0x40000000
+    OPEN_EXISTING = 3
+    ERROR_ACCESS_DENIED = 5
+    PURGE_RXCLEAR = 0x0008
+    PURGE_TXCLEAR = 0x0004
+    SETDTR = 5
+    CLRDTR = 6
+
+    class COMMTIMEOUTS(ctypes.Structure):
+        _fields_ = [
+            ("ReadIntervalTimeout", ctypes.c_uint32),
+            ("ReadTotalTimeoutMultiplier", ctypes.c_uint32),
+            ("ReadTotalTimeoutConstant", ctypes.c_uint32),
+            ("WriteTotalTimeoutMultiplier", ctypes.c_uint32),
+            ("WriteTotalTimeoutConstant", ctypes.c_uint32),
+        ]
+
+    def __init__(self, port: str, baudrate: int = 115200, timeout: float = 3.0, kernel32: Any = None) -> None:
+        from ctypes import wintypes
+
+        self.port = port
+        self.timeout = timeout
+        self._k32 = kernel32 if kernel32 is not None else ctypes.WinDLL("kernel32", use_last_error=True)
+        self._configure_prototypes(wintypes)
+
+        dev_path = port if port.startswith("\\\\.\\") else f"\\\\.\\{port}"
+        handle = self._k32.CreateFileW(
+            dev_path,
+            self.GENERIC_READ | self.GENERIC_WRITE,
+            0,
+            None,
+            self.OPEN_EXISTING,
+            0,
+            None,
+        )
+        invalid = ctypes.c_void_p(-1).value
+        if handle is None or handle == invalid or handle == 0:
+            err = self._get_last_error()
+            if err == self.ERROR_ACCESS_DENIED:
+                raise RuntimeError(
+                    f"Cannot open {port} (Windows Access Denied / Error 5). "
+                    f"Close the Serial Monitor tab in Arduino IDE (or any other program using {port}) and run again."
+                )
+            raise RuntimeError(f"Failed to open serial port {port} (WinError {err}). Check USB cable and port name.")
+
+        self._handle = handle
+        try:
+            dcb_buf = (ctypes.c_byte * 64)()
+            ctypes.cast(dcb_buf, ctypes.POINTER(ctypes.c_uint32))[0] = 28  # sizeof(DCB)
+            if not self._k32.GetCommState(self._handle, ctypes.byref(dcb_buf)):
+                raise RuntimeError(f"GetCommState failed on {port} (WinError {self._get_last_error()})")
+
+            spec = f"baud={baudrate} parity=N data=8 stop=1 dtr=on rts=on"
+            if not self._k32.BuildCommDCBW(spec, ctypes.byref(dcb_buf)):
+                raise RuntimeError(f"BuildCommDCBW failed on {port} (WinError {self._get_last_error()})")
+
+            if not self._k32.SetCommState(self._handle, ctypes.byref(dcb_buf)):
+                raise RuntimeError(f"SetCommState failed on {port} (WinError {self._get_last_error()})")
+
+            # Pulse DTR cleanly so Arduino Uno R3 resets deterministically like standard Serial tools
+            self._k32.EscapeCommFunction(self._handle, self.CLRDTR)
+            time.sleep(0.05)
+            self._k32.EscapeCommFunction(self._handle, self.SETDTR)
+
+            ms = max(50, int(timeout * 1000))
+            timeouts = self.COMMTIMEOUTS(50, 0, min(ms, 250), 0, ms)
+            if not self._k32.SetCommTimeouts(self._handle, ctypes.byref(timeouts)):
+                raise RuntimeError(f"SetCommTimeouts failed on {port} (WinError {self._get_last_error()})")
+
+            self.reset_input_buffer()
+        except Exception:
+            self.close()
+            raise
+
+    def _get_last_error(self) -> int:
+        if hasattr(self._k32, "GetLastError"):
+            return int(self._k32.GetLastError())
+        return int(getattr(ctypes, "get_last_error", lambda: 0)())
+
+    def _configure_prototypes(self, wintypes: Any) -> None:
+        self._k32.CreateFileW.argtypes = [
+            wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+            wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+        ]
+        self._k32.CreateFileW.restype = wintypes.HANDLE
+        self._k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        self._k32.CloseHandle.restype = wintypes.BOOL
+        self._k32.GetCommState.argtypes = [wintypes.HANDLE, wintypes.LPVOID]
+        self._k32.GetCommState.restype = wintypes.BOOL
+        self._k32.BuildCommDCBW.argtypes = [wintypes.LPCWSTR, wintypes.LPVOID]
+        self._k32.BuildCommDCBW.restype = wintypes.BOOL
+        self._k32.SetCommState.argtypes = [wintypes.HANDLE, wintypes.LPVOID]
+        self._k32.SetCommState.restype = wintypes.BOOL
+        self._k32.SetCommTimeouts.argtypes = [wintypes.HANDLE, ctypes.POINTER(self.COMMTIMEOUTS)]
+        self._k32.SetCommTimeouts.restype = wintypes.BOOL
+        self._k32.EscapeCommFunction.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        self._k32.EscapeCommFunction.restype = wintypes.BOOL
+        self._k32.PurgeComm.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        self._k32.PurgeComm.restype = wintypes.BOOL
+        self._k32.ReadFile.argtypes = [
+            wintypes.HANDLE, wintypes.LPVOID, wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID,
+        ]
+        self._k32.ReadFile.restype = wintypes.BOOL
+        self._k32.WriteFile.argtypes = [
+            wintypes.HANDLE, wintypes.LPCVOID, wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID,
+        ]
+        self._k32.WriteFile.restype = wintypes.BOOL
+
+    def reset_input_buffer(self) -> None:
+        if self._handle:
+            self._k32.PurgeComm(self._handle, self.PURGE_RXCLEAR | self.PURGE_TXCLEAR)
+
+    def write(self, data: bytes) -> int:
+        from ctypes import wintypes
+
+        written = wintypes.DWORD(0)
+        ok = self._k32.WriteFile(self._handle, data, len(data), ctypes.byref(written), None)
+        if not ok:
+            raise RuntimeError(f"WriteFile failed on {self.port} (WinError {self._get_last_error()})")
+        return int(written.value)
+
+    def readline(self) -> bytes:
+        from ctypes import wintypes
+
+        out = bytearray()
+        deadline = time.monotonic() + self.timeout
+        ch = (ctypes.c_char * 1)()
+        got = wintypes.DWORD(0)
+        while time.monotonic() < deadline:
+            ok = self._k32.ReadFile(self._handle, ch, 1, ctypes.byref(got), None)
+            if not ok:
+                raise RuntimeError(f"ReadFile failed on {self.port} (WinError {self._get_last_error()})")
+            if got.value == 1:
+                b = ch.raw[0]
+                out.append(b)
+                if b == 0x0A:  # '\n'
+                    break
+        return bytes(out)
+
+    def close(self) -> None:
+        if getattr(self, "_handle", None):
+            self._k32.CloseHandle(self._handle)
+            self._handle = None
+
+    def __enter__(self) -> "NativeWindowsSerial":
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
+
+
+class NativePosixSerial:
+    """Pure Python stdlib POSIX (Linux / macOS) serial driver via termios + select."""
+
+    def __init__(self, port: str, baudrate: int = 115200, timeout: float = 3.0) -> None:
+        import termios
+
+        self.port = port
+        self.timeout = timeout
+        self._fd = os.open(port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+        try:
+            baud_map = {
+                9600: termios.B9600,
+                19200: termios.B19200,
+                38400: termios.B38400,
+                57600: termios.B57600,
+                115200: termios.B115200,
+            }
+            b_const = baud_map.get(baudrate, termios.B115200)
+            attrs = termios.tcgetattr(self._fd)
+            attrs[0] = 0  # iflag: raw
+            attrs[1] = 0  # oflag: raw
+            attrs[2] = termios.CS8 | termios.CREAD | termios.CLOCAL
+            attrs[3] = 0  # lflag: non-canonical, no echo
+            attrs[4] = b_const
+            attrs[5] = b_const
+            attrs[6][termios.VMIN] = 0
+            attrs[6][termios.VTIME] = 0
+            termios.tcsetattr(self._fd, termios.TCSANOW, attrs)
+            self.reset_input_buffer()
+        except Exception:
+            self.close()
+            raise
+
+    def reset_input_buffer(self) -> None:
+        import termios
+
+        if self._fd >= 0:
+            try:
+                termios.tcflush(self._fd, termios.TCIFLUSH)
+            except Exception:
+                pass
+
+    def write(self, data: bytes) -> int:
+        import select
+
+        total = 0
+        while total < len(data):
+            _, wlist, _ = select.select([], [self._fd], [], self.timeout)
+            if not wlist:
+                raise RuntimeError(f"Write timeout on {self.port}")
+            total += os.write(self._fd, data[total:])
+        return total
+
+    def readline(self) -> bytes:
+        import select
+
+        out = bytearray()
+        deadline = time.monotonic() + self.timeout
+        while time.monotonic() < deadline:
+            rem = max(0.01, min(0.25, deadline - time.monotonic()))
+            rlist, _, _ = select.select([self._fd], [], [], rem)
+            if not rlist:
+                continue
+            chunk = os.read(self._fd, 1)
+            if not chunk:
+                continue
+            out.extend(chunk)
+            if chunk == b"\n":
+                break
+        return bytes(out)
+
+    def close(self) -> None:
+        if getattr(self, "_fd", -1) >= 0:
+            os.close(self._fd)
+            self._fd = -1
+
+    def __enter__(self) -> "NativePosixSerial":
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
+
+
+def open_serial_connection(port: str, baudrate: int, timeout: float = 3.0) -> Any:
+    """Uses pyserial if installed, otherwise uses built-in Win32 or POSIX stdlib driver."""
+    try:
+        import serial  # type: ignore
+        if serial is not None and hasattr(serial, "Serial"):
+            return serial.Serial(port, baudrate=baudrate, timeout=timeout)
+    except Exception:
+        pass
+
+    if os.name == "nt":
+        return NativeWindowsSerial(port, baudrate=baudrate, timeout=timeout)
+    return NativePosixSerial(port, baudrate=baudrate, timeout=timeout)
+
+
+def _discover_windows_ports(winreg_mod: Any = None) -> List[Tuple[str, str]]:
+    """Enumerates active Windows COM ports and friendly USB names via stdlib winreg."""
+    if winreg_mod is None:
+        import winreg as winreg_mod  # type: ignore
+
+    active_ports: List[str] = []
+    try:
+        with winreg_mod.OpenKey(winreg_mod.HKEY_LOCAL_MACHINE, r"HARDWARE\DEVICEMAP\SERIALCOMM") as key:
+            idx = 0
+            while True:
+                try:
+                    _, val, _ = winreg_mod.EnumValue(key, idx)
+                    if isinstance(val, str) and val.upper().startswith("COM"):
+                        active_ports.append(val)
+                    idx += 1
+                except OSError:
+                    break
+    except OSError:
+        pass
+
+    friendly_map: Dict[str, str] = {}
+    try:
+        with winreg_mod.OpenKey(winreg_mod.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Enum\USB") as usb_root:
+            i = 0
+            while True:
+                try:
+                    vid_pid = winreg_mod.EnumKey(usb_root, i)
+                    i += 1
+                except OSError:
+                    break
+                try:
+                    with winreg_mod.OpenKey(usb_root, vid_pid) as dev_key:
+                        j = 0
+                        while True:
+                            try:
+                                inst = winreg_mod.EnumKey(dev_key, j)
+                                j += 1
+                            except OSError:
+                                break
+                            try:
+                                with winreg_mod.OpenKey(dev_key, inst) as inst_key:
+                                    fname = ""
+                                    try:
+                                        fname, _ = winreg_mod.QueryValueEx(inst_key, "FriendlyName")
+                                    except OSError:
+                                        pass
+                                    with winreg_mod.OpenKey(inst_key, "Device Parameters") as dp_key:
+                                        pname, _ = winreg_mod.QueryValueEx(dp_key, "PortName")
+                                        if isinstance(pname, str):
+                                            friendly_map[pname.upper()] = f"{vid_pid} {fname}".strip()
+                            except OSError:
+                                continue
+                except OSError:
+                    continue
+    except OSError:
+        pass
+
+    results: List[Tuple[str, str]] = []
+    for p in active_ports:
+        results.append((p, friendly_map.get(p.upper(), "")))
+    return results
+
+
+def auto_detect_serial_port() -> str:
+    """Finds the Arduino Uno serial port across Windows, Linux, and macOS with zero pip dependencies."""
+    # 1. Try pyserial port metadata if installed
+    try:
+        import serial.tools.list_ports  # type: ignore
+        ports = list(serial.tools.list_ports.comports())
+        if ports:
+            for p in ports:
+                desc = f"{p.device} {p.description} {p.manufacturer or ''}".lower()
+                if any(k in desc for k in ("arduino", "ch340", "usbmodem", "ttyacm", "16u2", "2341", "2a03")):
+                    return p.device
+            return ports[0].device
+    except Exception:
+        pass
+
+    # 2. Windows stdlib winreg discovery (prioritizes Arduino VID_2341 / CH340 over Bluetooth COM ports)
+    if os.name == "nt":
+        candidates = _discover_windows_ports()
+        if not candidates:
+            raise RuntimeError(
+                "No active COM ports found in Windows. Verify the Arduino Uno USB-B cable is plugged in, "
+                "or specify '--port COM7' explicitly."
+            )
+        usb_keywords = ("arduino", "vid_2341", "vid_2a03", "vid_1a86", "ch340", "usb serial", "usbser")
+        ranked = sorted(
+            candidates,
+            key=lambda item: (
+                0 if any(k in item[1].lower() for k in usb_keywords) else (1 if item[1] else 2),
+                -int(item[0][3:]) if item[0][3:].isdigit() else 0,
+            ),
+        )
+        return ranked[0][0]
+
+    # 3. Linux & macOS stdlib glob discovery
+    patterns = [
+        "/dev/ttyACM*",
+        "/dev/ttyUSB*",
+        "/dev/cu.usbmodem*",
+        "/dev/cu.usbserial*",
+        "/dev/cu.wchusbserial*",
+    ]
+    for pat in patterns:
+        matches = sorted(glob.glob(pat))
+        if matches:
+            return matches[0]
+
+    raise RuntimeError(
+        "No Arduino USB serial port detected automatically. Pass '--port COM7' (Windows) or '--port /dev/ttyACM0' (Linux)."
+    )
+
+
+# ============================================================================
+# CRC-16, TIMESTAMP INFERENCE & AI DATASET EXPORT
+# ============================================================================
 
 def crc16_ccitt(text: str) -> int:
     crc = 0xFFFF
@@ -54,7 +431,6 @@ def compute_dew_point_c(temp_c: float, rh_pct: float) -> float:
 
 
 def compute_heat_index_c(temp_c: float, rh_pct: float) -> float:
-    # Steadman / NOAA Rothfusz apparent temperature in Celsius
     t_f = temp_c * 1.8 + 32.0
     hi_f = 0.5 * (t_f + 61.0 + ((t_f - 68.0) * 1.2) + (rh_pct * 0.094))
     if hi_f >= 80.0:
@@ -77,9 +453,10 @@ def parse_and_enrich_dump(
     download_dt_local: Optional[dt.datetime] = None,
 ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
     """
-    Validates CRC-16/CCITT on every row and infers sample timestamps from:
-      t_k = T_download - (N - 1 - k) * sampling_interval_s
-    for k = 0 .. N-1 (ordered oldest -> newest).
+    Validates CRC-16/CCITT on every row and infers sample timestamps backward from:
+      t_k = T_download - age_s - (N - 1 - k) * sampling_interval_s
+    where age_s (preserved in .noinit SRAM across USB DTR reset, 0 after cold power-off)
+    is the sub-interval age of the newest stored sample.
     """
     if download_dt_local is None:
         download_dt_local = dt.datetime.now().astimezone()
@@ -143,6 +520,7 @@ def parse_and_enrich_dump(
         )
 
     interval_s = int(meta.get("interval_s", "300"))
+    age_s = int(meta.get("age_s", "0"))
     ldr_fixed = float(meta.get("ldr_fixed_ohms", "10000"))
     ldr_r10 = float(meta.get("ldr_r10_ohms", "15000"))
     ldr_gamma = float(meta.get("ldr_gamma", "0.65"))
@@ -163,13 +541,11 @@ def parse_and_enrich_dump(
         ir_sat = int(parts[6])
         vcc_mv = int(parts[7])
 
-        # Timestamp inference: t_k = T_download - (N - 1 - k) * interval_s
-        offset_back_s = (n_total - 1 - k) * interval_s
+        offset_back_s = age_s + (n_total - 1 - k) * interval_s
         sample_dt_local = download_dt_local - dt.timedelta(seconds=offset_back_s)
         sample_dt_utc = sample_dt_local.astimezone(dt.timezone.utc)
         unix_epoch_s = round(sample_dt_utc.timestamp(), 3)
 
-        # Cyclical time-of-day encodings for ML models
         sec_of_day = (
             sample_dt_local.hour * 3600
             + sample_dt_local.minute * 60
@@ -179,12 +555,10 @@ def parse_and_enrich_dump(
         sin_tod = round(math.sin(angle), 6)
         cos_tod = round(math.cos(angle), 6)
 
-        # Psychrometrics
         ref_temp = temp_lm35 if temp_lm35 is not None else (float(temp_dht) if temp_dht is not None else None)
         dew_pt = compute_dew_point_c(ref_temp, float(dht_rh)) if (ref_temp is not None and dht_rh is not None) else None
         heat_idx = compute_heat_index_c(ref_temp, float(dht_rh)) if (ref_temp is not None and dht_rh is not None) else None
 
-        # Optical transformations
         light_pct = round((ldr_adc * 100.0) / 1023.0, 1)
         if ldr_adc <= 0:
             r_ldr_ohms = None
@@ -234,14 +608,15 @@ def parse_and_enrich_dump(
         })
 
     summary = {
-        "firmware_version": meta.get("fw", "2.0"),
+        "firmware_version": meta.get("fw", "2.1"),
         "download_timestamp_local": download_dt_local.isoformat(timespec="seconds"),
         "download_timestamp_utc": download_dt_local.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "sampling_interval_s": interval_s,
+        "latest_sample_age_s": age_s,
         "num_samples": n_total,
         "buffer_capacity": int(meta.get("capacity", "144")),
         "covered_duration_hours": round((max(0, n_total - 1) * interval_s) / 3600.0, 3),
-        "timestamp_inference_formula": "t_k = T_download - (N - 1 - k) * sampling_interval_s",
+        "timestamp_inference_formula": "t_k = T_download - age_s - (N - 1 - k) * sampling_interval_s",
         "stream_crc16": f"{stream_crc:04X}",
         "calibration": {
             "ldr_fixed_ohms": ldr_fixed,
@@ -294,12 +669,12 @@ def export_ai_datasets(
     sha256_csv = hashlib.sha256(csv_path.read_bytes()).hexdigest()
     exported: Dict[str, Path] = {"csv": csv_path, "jsonl": jsonl_path, "manifest": manifest_path}
 
-    # Optional Parquet export if pandas + pyarrow/fastparquet are installed
     try:
         import pandas as pd  # type: ignore
-        parquet_path = out_dir / f"{stem}.parquet"
-        pd.DataFrame(records).to_parquet(parquet_path, index=False)
-        exported["parquet"] = parquet_path
+        if pd is not None:
+            parquet_path = out_dir / f"{stem}.parquet"
+            pd.DataFrame(records).to_parquet(parquet_path, index=False)
+            exported["parquet"] = parquet_path
     except Exception:
         pass
 
@@ -328,25 +703,6 @@ def export_ai_datasets(
     return exported
 
 
-def auto_detect_serial_port() -> str:
-    try:
-        import serial.tools.list_ports  # type: ignore
-    except ImportError as exc:
-        raise RuntimeError(
-            "pyserial is not installed. Run 'pip install pyserial' or use '--serve' to open the browser Web Serial app."
-        ) from exc
-
-    ports = list(serial.tools.list_ports.comports())
-    if not ports:
-        raise RuntimeError("No serial ports detected. Check that the Arduino Uno USB-B cable is plugged in.")
-
-    for p in ports:
-        desc = f"{p.device} {p.description} {p.manufacturer or ''}".lower()
-        if any(k in desc for k in ("arduino", "ch340", "usbmodem", "ttyacm", "16u2", "2341")):
-            return p.device
-    return ports[0].device
-
-
 def download_from_arduino_usb(
     port: str,
     baud: int,
@@ -355,30 +711,54 @@ def download_from_arduino_usb(
     set_interval: Optional[int],
     commit_test: bool,
 ) -> None:
-    import serial  # type: ignore
-
     if port == "auto":
         port = auto_detect_serial_port()
 
     print(f"[1/4] Connecting to Arduino Uno on {port} @ {baud} baud (waiting for DTR boot)...")
-    with serial.Serial(port, baudrate=baud, timeout=3.0) as ser:
-        deadline = time.time() + 4.5
-        while time.time() < deadline:
+    with open_serial_connection(port, baudrate=baud, timeout=3.5) as ser:
+        ready_seen = False
+        deadline = time.monotonic() + 4.5
+        while time.monotonic() < deadline:
             raw = ser.readline().decode("ascii", errors="replace").strip()
-            if raw.startswith("#READY"):
+            if raw.startswith("#READY") or raw.startswith("#STATUS"):
                 print(f"      Arduino ready: {raw}")
+                ready_seen = True
                 break
 
-        ser.reset_input_buffer()
+        if not ready_seen:
+            # Board did not reset on open (e.g., POSIX non-DTR open or warm port): probe STATUS explicitly
+            ser.reset_input_buffer()
+            ser.write(b"STATUS\n")
+            probe_deadline = time.monotonic() + 2.5
+            while time.monotonic() < probe_deadline:
+                raw = ser.readline().decode("ascii", errors="replace").strip()
+                if raw.startswith("#STATUS") or raw.startswith("#READY"):
+                    print(f"      Arduino ready: {raw}")
+                    ready_seen = True
+                    break
+
+        if not ready_seen:
+            raise RuntimeError(
+                f"No response from {port} at {baud} baud. Verify v2.1 firmware is flashed and baud rate matches 115200."
+            )
 
         if commit_test:
             ser.write(b"COMMIT_NOW\n")
-            print("       Forced immediate sample:", ser.readline().decode("ascii", errors="replace").strip())
+            c_deadline = time.monotonic() + 3.0
+            while time.monotonic() < c_deadline:
+                c_line = ser.readline().decode("ascii", errors="replace").strip()
+                if c_line.startswith("#COMMITTED"):
+                    print(f"      Forced immediate sample: {c_line}")
+                    break
 
         if set_interval is not None:
             ser.write(f"INTERVAL {set_interval}\n".encode("ascii"))
-            resp = ser.readline().decode("ascii", errors="replace").strip()
-            print(f"      Interval updated: {resp}")
+            i_deadline = time.monotonic() + 3.0
+            while time.monotonic() < i_deadline:
+                resp = ser.readline().decode("ascii", errors="replace").strip()
+                if resp.startswith("#INTERVAL_SET") or resp.startswith("#ERR"):
+                    print(f"      Interval updated: {resp}")
+                    break
             return
 
         print("[2/4] Requesting non-volatile EEPROM dump (DUMP)...")
@@ -386,8 +766,8 @@ def download_from_arduino_usb(
         ser.write(b"DUMP\n")
 
         dump_lines: List[str] = []
-        end_deadline = time.time() + 10.0
-        while time.time() < end_deadline:
+        end_deadline = time.monotonic() + 10.0
+        while time.monotonic() < end_deadline:
             line = ser.readline().decode("ascii", errors="replace").strip()
             if not line:
                 continue
@@ -402,15 +782,19 @@ def download_from_arduino_usb(
             return
 
         exported = export_ai_datasets(summary, records, out_dir=out_dir)
-        print(f"      Saved {len(records)} records ({summary['covered_duration_hours']} h span):")
+        print(f"      Saved {len(records)} records ({summary['covered_duration_hours']} h span, age_s={summary['latest_sample_age_s']}s):")
         for kind, path in exported.items():
             print(f"        - {kind}: {path}")
 
         if clear_after:
             print("[4/4] Verified disk write. Sending CLEAR to erase Arduino EEPROM...")
             ser.write(b"CLEAR\n")
-            c_resp = ser.readline().decode("ascii", errors="replace").strip()
-            print(f"      Arduino confirmation: {c_resp}")
+            clr_deadline = time.monotonic() + 3.5
+            while time.monotonic() < clr_deadline:
+                c_resp = ser.readline().decode("ascii", errors="replace").strip()
+                if c_resp.startswith("#CLEARED"):
+                    print(f"      Arduino confirmation: {c_resp}")
+                    break
         else:
             print("[4/4] Kept records in Arduino EEPROM (pass --clear to erase after download).")
 
@@ -429,8 +813,8 @@ def serve_web_studio(port_num: int = 8765) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Download & timestamp Arduino Uno Meteorological Station EEPROM logs.")
-    parser.add_argument("--port", default="auto", help="Serial port (e.g., COM3, /dev/ttyACM0, or 'auto')")
+    parser = argparse.ArgumentParser(description="Zero-dependency downloader for Arduino Uno Meteorological Station EEPROM logs.")
+    parser.add_argument("--port", default="auto", help="Serial port (e.g., COM7, /dev/ttyACM0, or 'auto')")
     parser.add_argument("--baud", type=int, default=115200, help="Serial baud rate (default: 115200)")
     parser.add_argument("--out-dir", default="datasets", help="Output folder for AI datasets (default: ./datasets)")
     parser.add_argument("--clear", action="store_true", help="Clear Arduino EEPROM after verified save to disk")
@@ -445,23 +829,27 @@ def main() -> None:
         return
 
     out_dir = Path(args.out_dir)
-    if args.from_dump:
-        lines = Path(args.from_dump).read_text(encoding="utf-8").splitlines()
-        summary, records = parse_and_enrich_dump(lines)
-        exported = export_ai_datasets(summary, records, out_dir=out_dir)
-        print(f"Parsed {len(records)} CRC-verified records from {args.from_dump}:")
-        for kind, p in exported.items():
-            print(f"  - {kind}: {p}")
-        return
+    try:
+        if args.from_dump:
+            lines = Path(args.from_dump).read_text(encoding="utf-8").splitlines()
+            summary, records = parse_and_enrich_dump(lines)
+            exported = export_ai_datasets(summary, records, out_dir=out_dir)
+            print(f"Parsed {len(records)} CRC-verified records from {args.from_dump}:")
+            for kind, p in exported.items():
+                print(f"  - {kind}: {p}")
+            return
 
-    download_from_arduino_usb(
-        port=args.port,
-        baud=args.baud,
-        out_dir=out_dir,
-        clear_after=args.clear,
-        set_interval=args.set_interval,
-        commit_test=args.test_sample,
-    )
+        download_from_arduino_usb(
+            port=args.port,
+            baud=args.baud,
+            out_dir=out_dir,
+            clear_after=args.clear,
+            set_interval=args.set_interval,
+            commit_test=args.test_sample,
+        )
+    except RuntimeError as err:
+        print(f"\n[ERROR] {err}\n", file=sys.stderr)
+        sys.exit(1)
 
 
 if __name__ == "__main__":

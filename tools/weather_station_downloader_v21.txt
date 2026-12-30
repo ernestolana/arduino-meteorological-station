@@ -1,0 +1,984 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Arduino Meteorological Station v2.1 — AI Dataset Downloader</title>
+  <script src="https://cdn.tailwindcss.com/3.4.17"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1"></script>
+  <script src="https://unpkg.com/lucide@0.460.0/dist/umd/lucide.min.js"></script>
+  <style>
+    body { font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+  </style>
+</head>
+<body class="bg-slate-950 text-slate-100 min-h-screen">
+  <div class="max-w-7xl mx-auto px-4 sm:px-6 py-6 space-y-6">
+
+    <!-- Top Header -->
+    <header class="bg-slate-900 border border-slate-800 rounded-2xl p-5 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
+      <div class="space-y-1">
+        <div class="flex items-center gap-2.5">
+          <span class="inline-flex items-center justify-center w-9 h-9 rounded-xl bg-sky-500/15 text-sky-400 border border-sky-500/30">
+            <i data-lucide="cpu" class="w-5 h-5"></i>
+          </span>
+          <h1 class="text-xl sm:text-2xl font-semibold tracking-tight text-white">
+            Arduino Uno Meteorological Station <span class="text-sky-400">v2.1</span>
+          </h1>
+          <span id="connBadge" class="ml-2 px-2.5 py-0.5 text-xs font-medium rounded-full bg-slate-800 text-slate-300 border border-slate-700">
+            Offline / Preview Mode
+          </span>
+        </div>
+        <p class="text-sm text-slate-400">
+          CRC-16 verified EEPROM downloader, backward timestamp inference engine, and AI dataset exporter (CSV, JSONL, Manifest).
+        </p>
+      </div>
+
+      <div class="flex flex-wrap items-center gap-2.5">
+        <select id="baudSelect" aria-label="Baud Rate" class="bg-slate-800 border border-slate-700 text-slate-200 text-sm rounded-xl px-3 py-2 focus:outline-none focus:ring-2 focus:ring-sky-500">
+          <option value="115200" selected>115200 baud (v2.0 default)</option>
+          <option value="9600">9600 baud</option>
+        </select>
+        <button id="btnConnect" type="button" class="inline-flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-medium bg-sky-500 hover:bg-sky-400 text-slate-950 transition">
+          <i data-lucide="usb" class="w-4 h-4"></i>
+          <span id="btnConnectLabel">Connect Arduino USB</span>
+        </button>
+        <button id="btnDownloadUsb" type="button" disabled class="inline-flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-medium bg-emerald-500 hover:bg-emerald-400 disabled:opacity-40 disabled:pointer-events-none text-slate-950 transition">
+          <i data-lucide="download" class="w-4 h-4"></i>
+          <span>Pull EEPROM &amp; Export</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Status / Toast Banner -->
+    <div id="toastBanner" class="bg-slate-900/90 border border-slate-800 rounded-xl px-4 py-3 flex items-start justify-between gap-3 text-sm">
+      <div class="flex items-start gap-2.5">
+        <i data-lucide="info" class="w-4 h-4 text-sky-400 mt-0.5 shrink-0"></i>
+        <div id="toastText" class="text-slate-300">
+          Ready. Connect over USB in Chrome/Edge (via <span class="mono text-sky-300">python3 download_weather_data.py --serve</span> or HTTPS), or paste any <span class="mono text-sky-300">DUMP</span> block from Arduino Serial Monitor below.
+        </div>
+      </div>
+      <span id="clockReadout" class="mono text-xs text-slate-400 whitespace-nowrap"></span>
+    </div>
+
+    <!-- Hardware Controls & Export Toolbar -->
+    <section class="grid grid-cols-1 lg:grid-cols-12 gap-4">
+      <!-- USB Device Controls -->
+      <div class="lg:col-span-7 bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4">
+        <div class="flex items-center justify-between">
+          <h2 class="text-sm font-semibold uppercase tracking-wider text-slate-400">Device Memory &amp; Sampling Controls</h2>
+          <label class="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer select-none">
+            <input id="chkAutoClear" type="checkbox" checked class="rounded border-slate-600 bg-slate-800 text-sky-500 focus:ring-sky-500" />
+            <span>Auto-clear Arduino EEPROM after verified save</span>
+          </label>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2.5">
+          <button id="btnStatus" type="button" disabled class="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-medium bg-slate-800 hover:bg-slate-700 disabled:opacity-40 disabled:pointer-events-none text-slate-200 border border-slate-700 transition">
+            <i data-lucide="activity" class="w-3.5 h-3.5 text-sky-400"></i>
+            <span>Read Status</span>
+          </button>
+          <button id="btnCommitNow" type="button" disabled class="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-medium bg-slate-800 hover:bg-slate-700 disabled:opacity-40 disabled:pointer-events-none text-slate-200 border border-slate-700 transition">
+            <i data-lucide="plus-circle" class="w-3.5 h-3.5 text-amber-400"></i>
+            <span>Force Test Sample</span>
+          </button>
+          <button id="btnOpenClearModal" type="button" disabled class="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-medium bg-rose-500/15 hover:bg-rose-500/25 disabled:opacity-40 disabled:pointer-events-none text-rose-300 border border-rose-500/30 transition">
+            <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>
+            <span>Clear EEPROM</span>
+          </button>
+
+          <div class="flex items-center gap-1.5 ml-auto">
+            <select id="intervalSelect" aria-label="Sampling Interval" class="bg-slate-800 border border-slate-700 text-slate-200 text-xs rounded-xl px-2.5 py-2">
+              <option value="60">60 s (1 min · 2.4 h max)</option>
+              <option value="300" selected>300 s (5 min · 12.0 h max)</option>
+              <option value="600">600 s (10 min · 24.0 h max)</option>
+              <option value="900">900 s (15 min · 36.0 h max)</option>
+            </select>
+            <button id="btnApplyInterval" type="button" disabled class="px-3 py-2 rounded-xl text-xs font-medium bg-sky-500/20 hover:bg-sky-500/30 disabled:opacity-40 disabled:pointer-events-none text-sky-300 border border-sky-500/30 transition">
+              Set Rate
+            </button>
+          </div>
+        </div>
+
+        <!-- Timestamp Anchor Control -->
+        <div class="pt-2 border-t border-slate-800/80 grid grid-cols-1 sm:grid-cols-2 gap-3 items-end">
+          <div>
+            <label for="anchorTimeInput" class="block text-xs text-slate-400 mb-1">
+              Download Reference Clock (<span class="mono">T_download</span>)
+            </label>
+            <input id="anchorTimeInput" type="datetime-local" step="1" class="w-full bg-slate-800 border border-slate-700 text-slate-200 text-xs mono rounded-xl px-3 py-2" />
+          </div>
+          <div class="flex gap-2">
+            <button id="btnSnapNow" type="button" class="flex-1 px-3 py-2 rounded-xl text-xs font-medium bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition">
+              Use Current Laptop Time
+            </button>
+            <button id="btnRecomputeTime" type="button" class="flex-1 px-3 py-2 rounded-xl text-xs font-medium bg-sky-500/20 hover:bg-sky-500/30 text-sky-300 border border-sky-500/30 transition">
+              Re-infer Timestamps
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- AI Dataset Export Panel -->
+      <div class="lg:col-span-5 bg-slate-900 border border-slate-800 rounded-2xl p-5 flex flex-col justify-between space-y-4">
+        <div>
+          <h2 class="text-sm font-semibold uppercase tracking-wider text-slate-400">Export AI Training &amp; Evaluation Files</h2>
+          <p class="text-xs text-slate-400 mt-1">
+            Includes ISO-8601 UTC/Local timestamps, Unix epoch, diurnal <span class="mono">sin/cos</span> encodings, physical SI features, raw 10-bit ADCs, and quality flags.
+          </p>
+        </div>
+
+        <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+          <button id="btnExportCsv" type="button" class="flex flex-col items-center justify-center p-3 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-emerald-300 transition">
+            <span class="text-sm font-semibold">.CSV</span>
+            <span class="text-[11px] text-emerald-400/80">Tidy Tabular</span>
+          </button>
+          <button id="btnExportJsonl" type="button" class="flex flex-col items-center justify-center p-3 rounded-xl bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/30 text-sky-300 transition">
+            <span class="text-sm font-semibold">.JSONL</span>
+            <span class="text-[11px] text-sky-400/80">HF / Streaming</span>
+          </button>
+          <button id="btnExportManifest" type="button" class="flex flex-col items-center justify-center p-3 rounded-xl bg-violet-500/15 hover:bg-violet-500/25 border border-violet-500/30 text-violet-300 transition">
+            <span class="text-sm font-semibold">Manifest</span>
+            <span class="text-[11px] text-violet-400/80">Schema JSON</span>
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Summary KPI Strip -->
+    <section class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+      <div class="bg-slate-900 border border-slate-800 rounded-xl p-3.5">
+        <div class="text-xs text-slate-400">Stored Records</div>
+        <div id="kpiCount" class="text-lg font-semibold mono text-white mt-0.5">0 / 144</div>
+      </div>
+      <div class="bg-slate-900 border border-slate-800 rounded-xl p-3.5">
+        <div class="text-xs text-slate-400">Sampling Rate</div>
+        <div id="kpiInterval" class="text-lg font-semibold mono text-sky-400 mt-0.5">300 s</div>
+      </div>
+      <div class="bg-slate-900 border border-slate-800 rounded-xl p-3.5">
+        <div class="text-xs text-slate-400">Time Span</div>
+        <div id="kpiSpan" class="text-lg font-semibold mono text-white mt-0.5">0.00 h</div>
+      </div>
+      <div class="bg-slate-900 border border-slate-800 rounded-xl p-3.5">
+        <div class="text-xs text-slate-400">Mean Temp (LM35)</div>
+        <div id="kpiTemp" class="text-lg font-semibold mono text-amber-400 mt-0.5">-- °C</div>
+      </div>
+      <div class="bg-slate-900 border border-slate-800 rounded-xl p-3.5">
+        <div class="text-xs text-slate-400">Mean Humidity</div>
+        <div id="kpiRh" class="text-lg font-semibold mono text-teal-400 mt-0.5">-- %</div>
+      </div>
+      <div class="bg-slate-900 border border-slate-800 rounded-xl p-3.5">
+        <div class="text-xs text-slate-400">CRC-16 Integrity</div>
+        <div id="kpiCrc" class="text-lg font-semibold mono text-emerald-400 mt-0.5">PASS</div>
+      </div>
+    </section>
+
+    <!-- Multi-Channel Telemetry Charts -->
+    <section class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+      <div class="bg-slate-900 border border-slate-800 rounded-2xl p-4 space-y-2">
+        <div class="flex items-center justify-between">
+          <h3 class="text-sm font-medium text-slate-200">Thermal &amp; Hygrometric Profile (°C / %RH)</h3>
+          <span class="text-xs text-slate-400">LM35, Dew Point, Relative Humidity</span>
+        </div>
+        <div class="relative h-64">
+          <canvas id="chartThermal"></canvas>
+        </div>
+      </div>
+
+      <div class="bg-slate-900 border border-slate-800 rounded-2xl p-4 space-y-2">
+        <div class="flex items-center justify-between">
+          <h3 class="text-sm font-medium text-slate-200">Optical &amp; Near-IR Radiation (lux / W/m²)</h3>
+          <span class="text-xs text-slate-400">CdS 540 nm LDR &amp; LT1893 860 nm IR</span>
+        </div>
+        <div class="relative h-64">
+          <canvas id="chartOptical"></canvas>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tabs: Dataset Preview Table vs Paste Serial Dump / Raw Console -->
+    <section class="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden">
+      <div class="border-b border-slate-800 px-4 pt-3 flex flex-wrap items-center justify-between gap-2">
+        <div class="flex gap-2">
+          <button id="tabBtnTable" type="button" class="px-3.5 py-2 text-xs font-semibold border-b-2 border-sky-400 text-sky-400">
+            Inferred Timestamp Dataset Table
+          </button>
+          <button id="tabBtnDump" type="button" class="px-3.5 py-2 text-xs font-semibold border-b-2 border-transparent text-slate-400 hover:text-slate-200">
+            Paste Serial DUMP / Raw Log
+          </button>
+        </div>
+        <div class="text-xs text-slate-400 pb-2 mono" id="rangeSummaryLabel"></div>
+      </div>
+
+      <!-- Table View -->
+      <div id="panelTable" class="p-4 overflow-x-auto">
+        <table class="w-full text-left border-collapse text-xs mono">
+          <thead>
+            <tr class="border-b border-slate-800 text-slate-400">
+              <th class="py-2 pr-3">#</th>
+              <th class="py-2 pr-3">Inferred Local Time</th>
+              <th class="py-2 pr-3">UTC ISO-8601</th>
+              <th class="py-2 pr-3 text-right">LM35 (°C)</th>
+              <th class="py-2 pr-3 text-right">RH (%)</th>
+              <th class="py-2 pr-3 text-right">DewPt (°C)</th>
+              <th class="py-2 pr-3 text-right">Light (lx)</th>
+              <th class="py-2 pr-3 text-right">IR (W/m²)</th>
+              <th class="py-2 pr-3 text-right">Vcc (mV)</th>
+              <th class="py-2 text-center">Flag</th>
+            </tr>
+          </thead>
+          <tbody id="datasetTableBody" class="divide-y divide-slate-800/60 text-slate-200"></tbody>
+        </table>
+      </div>
+
+      <!-- Paste Serial Dump View -->
+      <div id="panelDump" class="hidden p-4 space-y-3">
+        <p class="text-xs text-slate-400">
+          On any computer without Web Serial or Python, open Arduino IDE Serial Monitor (<span class="mono text-slate-200">115200 baud</span>), send <span class="mono text-sky-300">DUMP</span>, paste the output below, and click <b>Parse &amp; Verify CRC-16</b> (then send <span class="mono text-rose-300">CLEAR</span> in Serial Monitor to reset EEPROM).
+        </p>
+        <textarea id="dumpTextarea" rows="10" class="w-full bg-slate-950 border border-slate-800 rounded-xl p-3 text-xs mono text-slate-200 focus:outline-none focus:ring-2 focus:ring-sky-500"></textarea>
+        <div class="flex flex-wrap gap-2.5">
+          <button id="btnParseDump" type="button" class="px-4 py-2 rounded-xl text-xs font-semibold bg-sky-500 hover:bg-sky-400 text-slate-950 transition">
+            Parse &amp; Verify CRC-16
+          </button>
+          <button id="btnLoadDemo" type="button" class="px-4 py-2 rounded-xl text-xs font-medium bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition">
+            Load Verified Bench Baseline Dump
+          </button>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <!-- Clear EEPROM Confirmation Modal (No browser confirm()) -->
+  <div id="clearModal" class="hidden fixed inset-0 z-50 bg-slate-950/80 flex items-center justify-center p-4">
+    <div class="bg-slate-900 border border-slate-700 rounded-2xl max-w-md w-full p-5 space-y-4 shadow-2xl">
+      <div class="flex items-center gap-2.5 text-rose-400">
+        <i data-lucide="alert-triangle" class="w-5 h-5"></i>
+        <h3 class="text-base font-semibold text-white">Erase Arduino Non-Volatile EEPROM?</h3>
+      </div>
+      <p class="text-sm text-slate-300">
+        This sends <span class="mono text-rose-300">CLEAR</span> to reset all 144 EEPROM record slots to empty (<span class="mono">0/144</span>). Make sure you have exported your CSV or JSONL dataset first.
+      </p>
+      <div class="flex justify-end gap-2.5">
+        <button id="btnCancelClear" type="button" class="px-4 py-2 rounded-xl text-xs font-medium bg-slate-800 hover:bg-slate-700 text-slate-200">
+          Cancel
+        </button>
+        <button id="btnConfirmClear" type="button" class="px-4 py-2 rounded-xl text-xs font-semibold bg-rose-500 hover:bg-rose-400 text-slate-950">
+          Erase EEPROM Now
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    // ---------------- CRC-16/CCITT & PHYSICS ENGINE ----------------
+    function crc16Ccitt(str) {
+      let crc = 0xFFFF;
+      for (let i = 0; i < str.length; i++) {
+        crc ^= (str.charCodeAt(i) & 0xFF) << 8;
+        for (let b = 0; b < 8; b++) {
+          crc = (crc & 0x8000) ? (((crc << 1) ^ 0x1021) & 0xFFFF) : ((crc << 1) & 0xFFFF);
+        }
+      }
+      return crc;
+    }
+
+    function hex4(num) {
+      return num.toString(16).toUpperCase().padStart(4, '0');
+    }
+
+    function computeDewPointC(t, rh) {
+      const r = Math.max(1, Math.min(100, rh));
+      const a = 17.27, b = 237.7;
+      const alpha = ((a * t) / (b + t)) + Math.log(r / 100);
+      return Number(((b * alpha) / (a - alpha)).toFixed(2));
+    }
+
+    function computeHeatIndexC(t, rh) {
+      const tf = t * 1.8 + 32;
+      let hif = 0.5 * (tf + 61 + ((tf - 68) * 1.2) + (rh * 0.094));
+      if (hif >= 80) {
+        hif = -42.379 + 2.04901523 * tf + 10.14333127 * rh
+            - 0.22475541 * tf * rh - 0.00683783 * tf * tf
+            - 0.05481717 * rh * rh + 0.00122874 * tf * tf * rh
+            + 0.00085282 * tf * rh * rh - 0.00000199 * tf * tf * rh * rh;
+      }
+      return Number(((hif - 32) / 1.8).toFixed(2));
+    }
+
+    function formatLocalIso(d) {
+      const pad = (n) => String(n).padStart(2, '0');
+      const tzMin = -d.getTimezoneOffset();
+      const sign = tzMin >= 0 ? '+' : '-';
+      const absM = Math.abs(tzMin);
+      const hh = pad(Math.floor(absM / 60));
+      const mm = pad(absM % 60);
+      return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}${sign}${hh}:${mm}`;
+    }
+
+    function toDatetimeLocalValue(d) {
+      const pad = (n) => String(n).padStart(2, '0');
+      return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+    }
+
+    // Build grounded baseline dump anchored to verified live hardware measurements
+    // (View 1/4: 23.4 C / 14.7 C DewPt, View 2/4: 58% RH / 25 C, View 3/4: 633 lx, View 4/4: 2.85 W/m2)
+    function generateBaselineDump() {
+      const rows = [
+        [0, "21.8", "64", "23", 520, 290, 0, 4950],
+        [1, "22.0", "63", "23", 565, 330, 0, 4950],
+        [2, "22.2", "62", "23", 610, 365, 0, 4950],
+        [3, "22.5", "61", "24", 670, 410, 0, 4950],
+        [4, "22.7", "60", "24", 740, 455, 0, 4950],
+        [5, "22.9", "60", "24", 815, 495, 0, 4950],
+        [6, "23.1", "59", "24", 860, 530, 0, 4950],
+        [7, "23.2", "59", "25", 895, 555, 0, 4950],
+        [8, "23.3", "58", "25", 915, 570, 0, 4950],
+        [9, "23.4", "58", "25", 931, 583, 0, 4950],
+        [10, "23.5", "57", "25", 922, 575, 0, 4950],
+        [11, "23.4", "58", "25", 904, 548, 0, 4950]
+      ];
+      const out = [
+        "#BEGIN_DUMP",
+        `#META,fw=2.0,records=${rows.length},capacity=144,interval_s=300,lm35_enabled=1,ldr_fixed_ohms=10000,ldr_r10_ohms=15000,ldr_gamma=0.65,ir_load_ohms=10000,ir_resp=1.00`,
+        "#COLS,seq_idx,temp_lm35_c,dht_rh_pct,temp_dht_c,ldr_adc_raw,ir_adc_5v_norm,ir_sat,vcc_mv,row_crc16"
+      ];
+      let streamCrc = 0xFFFF;
+      for (const r of rows) {
+        const payload = r.join(",");
+        const rCrc = crc16Ccitt(payload);
+        for (let i = 0; i < payload.length; i++) {
+          streamCrc ^= (payload.charCodeAt(i) & 0xFF) << 8;
+          for (let b = 0; b < 8; b++) {
+            streamCrc = (streamCrc & 0x8000) ? (((streamCrc << 1) ^ 0x1021) & 0xFFFF) : ((streamCrc << 1) & 0xFFFF);
+          }
+        }
+        out.push(`${payload},${hex4(rCrc)}`);
+      }
+      out.push(`#END_DUMP,records=${rows.length},stream_crc16=${hex4(streamCrc)}`);
+      return out.join("\n");
+    }
+
+    // ---------------- STATE ----------------
+    let currentDataset = { summary: null, records: [], rawDump: "" };
+    let chartThermal = null;
+    let chartOptical = null;
+
+    // Web Serial state
+    let serialPort = null;
+    let serialReader = null;
+    let rxLineBuffer = "";
+    let lineListeners = [];
+
+    function showToast(msg, tone = "info") {
+      const banner = document.getElementById("toastBanner");
+      const text = document.getElementById("toastText");
+      text.textContent = msg;
+      banner.className = "rounded-xl px-4 py-3 flex items-start justify-between gap-3 text-sm border " + (
+        tone === "error" ? "bg-rose-950/50 border-rose-700/60 text-rose-200" :
+        tone === "success" ? "bg-emerald-950/50 border-emerald-700/60 text-emerald-200" :
+        "bg-slate-900/90 border-slate-800 text-slate-300"
+      );
+    }
+
+    // ---------------- DUMP PARSER & TIMESTAMP INFERENCE ----------------
+    function parseDumpText(text, anchorDate) {
+      const lines = text.split(/\r?\n/);
+      let inDump = false;
+      const meta = {};
+      const endInfo = {};
+      const rawRows = [];
+
+      for (const raw of lines) {
+        const line = raw.trim();
+        if (!line) continue;
+        if (line === "#BEGIN_DUMP") { inDump = true; continue; }
+        if (!inDump) continue;
+        if (line.startsWith("#META,")) {
+          line.slice(6).split(",").forEach(kv => {
+            const idx = kv.indexOf("=");
+            if (idx > 0) meta[kv.slice(0, idx).trim()] = kv.slice(idx + 1).trim();
+          });
+        } else if (line.startsWith("#COLS,")) {
+          continue;
+        } else if (line.startsWith("#END_DUMP,")) {
+          line.slice(10).split(",").forEach(kv => {
+            const idx = kv.indexOf("=");
+            if (idx > 0) endInfo[kv.slice(0, idx).trim()] = kv.slice(idx + 1).trim();
+          });
+          break;
+        } else if (!line.startsWith("#")) {
+          const commaIdx = line.lastIndexOf(",");
+          if (commaIdx < 0) throw new Error(`Malformed row: ${line}`);
+          const payload = line.slice(0, commaIdx);
+          const crcHex = line.slice(commaIdx + 1);
+          const calc = crc16Ccitt(payload);
+          if (calc !== parseInt(crcHex, 16)) {
+            throw new Error(`CRC-16 mismatch on row "${payload}": expected ${crcHex}, got ${hex4(calc)}`);
+          }
+          rawRows.push(payload);
+        }
+      }
+
+      if (!endInfo.stream_crc16) {
+        throw new Error("Missing #END_DUMP trailer. Ensure full DUMP output was captured.");
+      }
+      const expectedCount = parseInt(endInfo.records || meta.records || "0", 10);
+      if (rawRows.length !== expectedCount) {
+        throw new Error(`Row count mismatch: header=${expectedCount}, parsed=${rawRows.length}`);
+      }
+
+      let streamCrc = 0xFFFF;
+      for (const p of rawRows) {
+        for (let i = 0; i < p.length; i++) {
+          streamCrc ^= (p.charCodeAt(i) & 0xFF) << 8;
+          for (let b = 0; b < 8; b++) {
+            streamCrc = (streamCrc & 0x8000) ? (((streamCrc << 1) ^ 0x1021) & 0xFFFF) : ((streamCrc << 1) & 0xFFFF);
+          }
+        }
+      }
+      if (streamCrc !== parseInt(endInfo.stream_crc16, 16)) {
+        throw new Error(`Stream CRC-16 mismatch: expected ${endInfo.stream_crc16}, got ${hex4(streamCrc)}`);
+      }
+
+      const intervalS = parseInt(meta.interval_s || "300", 10);
+      const ageS = parseInt(meta.age_s || "0", 10);
+      const ldrFixed = parseFloat(meta.ldr_fixed_ohms || "10000");
+      const ldrR10 = parseFloat(meta.ldr_r10_ohms || "15000");
+      const ldrGamma = parseFloat(meta.ldr_gamma || "0.65");
+      const irLoad = parseFloat(meta.ir_load_ohms || "10000");
+      const irResp = parseFloat(meta.ir_resp || "1.0");
+
+      const n = rawRows.length;
+      const records = rawRows.map((payload, k) => {
+        const parts = payload.split(",");
+        const seqIdx = parseInt(parts[0], 10);
+        const tempLm35 = parts[1] === "NA" ? null : Number(parseFloat(parts[1]).toFixed(1));
+        const dhtRh = parts[2] === "NA" ? null : parseInt(parts[2], 10);
+        const tempDht = parts[3] === "NA" ? null : parseInt(parts[3], 10);
+        const ldrAdc = parseInt(parts[4], 10);
+        const irNormAdc = parseInt(parts[5], 10);
+        const irSat = parseInt(parts[6], 10);
+        const vccMv = parseInt(parts[7], 10);
+
+        // Exact backward timestamp inference: t_k = T_download - (N - 1 - k) * interval_s
+        const sampleMs = anchorDate.getTime() - ((ageS + (n - 1 - k) * intervalS) * 1000);
+        const sampleDate = new Date(sampleMs);
+        const secOfDay = sampleDate.getHours() * 3600 + sampleDate.getMinutes() * 60 + sampleDate.getSeconds();
+        const angle = 2 * Math.PI * (secOfDay / 86400);
+
+        const refTemp = tempLm35 !== null ? tempLm35 : tempDht;
+        const dewPt = (refTemp !== null && dhtRh !== null) ? computeDewPointC(refTemp, dhtRh) : null;
+        const heatIdx = (refTemp !== null && dhtRh !== null) ? computeHeatIndexC(refTemp, dhtRh) : null;
+
+        const lightPct = Number(((ldrAdc * 100) / 1023).toFixed(1));
+        let rLdr = null, lux = 0;
+        if (ldrAdc >= 1022) {
+          rLdr = 10; lux = 99999;
+        } else if (ldrAdc > 0) {
+          rLdr = Number((ldrFixed * ((1023 - ldrAdc) / ldrAdc)).toFixed(1));
+          lux = Number(Math.min(99999, 10 * Math.pow(ldrR10 / rLdr, 1 / ldrGamma)).toFixed(2));
+        }
+
+        const irMv = (irNormAdc * 5000) / 1023;
+        const irMa = irMv / irLoad;
+        const irUa = Number((irMa * 1000).toFixed(2));
+        const irWm2 = Number(((irMa / irResp) * 10).toFixed(4));
+
+        const flags = [];
+        if (dhtRh === null) flags.push("DHT_ERR");
+        if (irSat) flags.push("IR_SAT");
+
+        return {
+          sample_index: seqIdx,
+          timestamp_utc: sampleDate.toISOString().replace(/\.\d{3}Z$/, "Z"),
+          timestamp_local: formatLocalIso(sampleDate),
+          unix_epoch_s: Number((sampleMs / 1000).toFixed(3)),
+          sin_time_of_day: Number(Math.sin(angle).toFixed(6)),
+          cos_time_of_day: Number(Math.cos(angle).toFixed(6)),
+          temp_lm35_c: tempLm35,
+          temp_dht11_c: tempDht,
+          rel_humidity_pct: dhtRh,
+          dew_point_c: dewPt,
+          heat_index_c: heatIdx,
+          illuminance_lux: lux,
+          light_pct: lightPct,
+          ldr_resistance_ohms: rLdr,
+          ir_irradiance_wm2: irWm2,
+          ir_photocurrent_ua: irUa,
+          supply_vcc_mv: vccMv,
+          ldr_adc_raw: ldrAdc,
+          ir_adc_5v_norm: irNormAdc,
+          dht11_valid: dhtRh === null ? 0 : 1,
+          ir_saturated: irSat,
+          quality_flag: flags.length ? flags.join("|") : "OK"
+        };
+      });
+
+      const summary = {
+        firmware_version: meta.fw || "2.0",
+        download_timestamp_local: formatLocalIso(anchorDate),
+        download_timestamp_utc: anchorDate.toISOString().replace(/\.\d{3}Z$/, "Z"),
+        sampling_interval_s: intervalS,
+        num_samples: n,
+        buffer_capacity: parseInt(meta.capacity || "144", 10),
+        covered_duration_hours: Number(((Math.max(0, n - 1) * intervalS) / 3600).toFixed(3)),
+        timestamp_inference_formula: "t_k = T_download - (N - 1 - k) * sampling_interval_s",
+        stream_crc16: hex4(streamCrc)
+      };
+
+      return { summary, records, rawDump: text };
+    }
+
+    // ---------------- UI RENDERING ----------------
+    function renderAll() {
+      const { summary, records } = currentDataset;
+      if (!summary) return;
+
+      document.getElementById("kpiCount").textContent = `${summary.num_samples} / ${summary.buffer_capacity}`;
+      document.getElementById("kpiInterval").textContent = `${summary.sampling_interval_s} s`;
+      document.getElementById("kpiSpan").textContent = `${summary.covered_duration_hours} h`;
+      document.getElementById("kpiCrc").textContent = `OK (${summary.stream_crc16})`;
+
+      const validTemps = records.map(r => r.temp_lm35_c).filter(v => v !== null);
+      const validRhs = records.map(r => r.rel_humidity_pct).filter(v => v !== null);
+      document.getElementById("kpiTemp").textContent = validTemps.length
+        ? `${(validTemps.reduce((a, b) => a + b, 0) / validTemps.length).toFixed(1)} °C` : "-- °C";
+      document.getElementById("kpiRh").textContent = validRhs.length
+        ? `${Math.round(validRhs.reduce((a, b) => a + b, 0) / validRhs.length)} %` : "-- %";
+
+      if (records.length > 0) {
+        document.getElementById("rangeSummaryLabel").textContent =
+          `${records[0].timestamp_local.slice(11, 19)} → ${records[records.length - 1].timestamp_local.slice(11, 19)} (${records.length} rows)`;
+      } else {
+        document.getElementById("rangeSummaryLabel").textContent = "0 rows";
+      }
+
+      // Populate Table
+      const tbody = document.getElementById("datasetTableBody");
+      tbody.innerHTML = "";
+      records.forEach(r => {
+        const tr = document.createElement("tr");
+        tr.className = "hover:bg-slate-800/40";
+        const badgeCls = r.quality_flag === "OK"
+          ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
+          : "bg-amber-500/15 text-amber-300 border-amber-500/30";
+        tr.innerHTML = `
+          <td class="py-1.5 pr-3 text-slate-400">${r.sample_index}</td>
+          <td class="py-1.5 pr-3">${r.timestamp_local}</td>
+          <td class="py-1.5 pr-3 text-slate-400">${r.timestamp_utc}</td>
+          <td class="py-1.5 pr-3 text-right text-amber-300">${r.temp_lm35_c !== null ? r.temp_lm35_c.toFixed(1) : "NA"}</td>
+          <td class="py-1.5 pr-3 text-right text-teal-300">${r.rel_humidity_pct !== null ? r.rel_humidity_pct : "NA"}</td>
+          <td class="py-1.5 pr-3 text-right">${r.dew_point_c !== null ? r.dew_point_c.toFixed(1) : "NA"}</td>
+          <td class="py-1.5 pr-3 text-right text-sky-300">${r.illuminance_lux.toFixed(1)}</td>
+          <td class="py-1.5 pr-3 text-right text-violet-300">${r.ir_irradiance_wm2.toFixed(2)}</td>
+          <td class="py-1.5 pr-3 text-right text-slate-400">${r.supply_vcc_mv}</td>
+          <td class="py-1.5 text-center"><span class="px-2 py-0.5 rounded-full text-[10px] border ${badgeCls}">${r.quality_flag}</span></td>
+        `;
+        tbody.appendChild(tr);
+      });
+
+      // Charts
+      const labels = records.map(r => r.timestamp_local.slice(11, 16));
+      if (chartThermal) chartThermal.destroy();
+      if (chartOptical) chartOptical.destroy();
+
+      chartThermal = new Chart(document.getElementById("chartThermal"), {
+        type: "line",
+        data: {
+          labels,
+          datasets: [
+            { label: "LM35 Temp (°C)", data: records.map(r => r.temp_lm35_c), borderColor: "#fbbf24", backgroundColor: "#fbbf24", tension: 0.28, pointRadius: 2.5 },
+            { label: "Dew Point (°C)", data: records.map(r => r.dew_point_c), borderColor: "#38bdf8", backgroundColor: "#38bdf8", borderDash: [4, 3], tension: 0.28, pointRadius: 2 },
+            { label: "Humidity (%RH)", data: records.map(r => r.rel_humidity_pct), borderColor: "#2dd4bf", backgroundColor: "#2dd4bf", yAxisID: "yRh", tension: 0.28, pointRadius: 2 }
+          ]
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          interaction: { mode: "index", intersect: false },
+          plugins: { legend: { labels: { color: "#cbd5e1", boxWidth: 12, font: { size: 11 } } } },
+          scales: {
+            x: { ticks: { color: "#94a3b8", font: { size: 10 } }, grid: { color: "rgba(148,163,184,0.1)" } },
+            y: { position: "left", ticks: { color: "#fbbf24", font: { size: 10 } }, grid: { color: "rgba(148,163,184,0.1)" } },
+            yRh: { position: "right", min: 0, max: 100, ticks: { color: "#2dd4bf", font: { size: 10 } }, grid: { drawOnChartArea: false } }
+          }
+        }
+      });
+
+      chartOptical = new Chart(document.getElementById("chartOptical"), {
+        type: "line",
+        data: {
+          labels,
+          datasets: [
+            { label: "Visible Light (lux)", data: records.map(r => r.illuminance_lux), borderColor: "#38bdf8", backgroundColor: "#38bdf8", tension: 0.28, pointRadius: 2.5 },
+            { label: "Near-IR 860 nm (W/m²)", data: records.map(r => r.ir_irradiance_wm2), borderColor: "#c084fc", backgroundColor: "#c084fc", yAxisID: "yIr", tension: 0.28, pointRadius: 2.5 }
+          ]
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          interaction: { mode: "index", intersect: false },
+          plugins: { legend: { labels: { color: "#cbd5e1", boxWidth: 12, font: { size: 11 } } } },
+          scales: {
+            x: { ticks: { color: "#94a3b8", font: { size: 10 } }, grid: { color: "rgba(148,163,184,0.1)" } },
+            y: { position: "left", ticks: { color: "#38bdf8", font: { size: 10 } }, grid: { color: "rgba(148,163,184,0.1)" } },
+            yIr: { position: "right", ticks: { color: "#c084fc", font: { size: 10 } }, grid: { drawOnChartArea: false } }
+          }
+        }
+      });
+    }
+
+    // ---------------- FILE DOWNLOAD HELPERS ----------------
+    function triggerBlobDownload(filename, mime, content) {
+      const blob = new Blob([content], { type: mime });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+
+    function fileStamp() {
+      const s = (currentDataset.summary?.download_timestamp_local || formatLocalIso(new Date()));
+      return s.slice(0, 19).replace(/[-:]/g, "").replace("T", "_");
+    }
+
+    const EXPORT_COLS = [
+      "sample_index", "timestamp_utc", "timestamp_local", "unix_epoch_s",
+      "sin_time_of_day", "cos_time_of_day", "temp_lm35_c", "temp_dht11_c",
+      "rel_humidity_pct", "dew_point_c", "heat_index_c", "illuminance_lux",
+      "light_pct", "ldr_resistance_ohms", "ir_irradiance_wm2", "ir_photocurrent_ua",
+      "supply_vcc_mv", "ldr_adc_raw", "ir_adc_5v_norm", "dht11_valid",
+      "ir_saturated", "quality_flag"
+    ];
+
+    function exportCsvFile() {
+      const { records } = currentDataset;
+      if (!records.length) { showToast("No records loaded to export.", "error"); return false; }
+      const lines = [EXPORT_COLS.join(",")];
+      for (const r of records) {
+        lines.push(EXPORT_COLS.map(c => (r[c] === null || r[c] === undefined) ? "" : String(r[c])).join(","));
+      }
+      const fn = `meteo_session_${fileStamp()}.csv`;
+      triggerBlobDownload(fn, "text/csv;charset=utf-8", lines.join("\n") + "\n");
+      showToast(`Exported ${records.length} timestamped rows to ${fn}.`, "success");
+      return true;
+    }
+
+    function exportJsonlFile() {
+      const { records } = currentDataset;
+      if (!records.length) { showToast("No records loaded to export.", "error"); return false; }
+      const body = records.map(r => JSON.stringify(r)).join("\n") + "\n";
+      const fn = `meteo_session_${fileStamp()}.jsonl`;
+      triggerBlobDownload(fn, "application/x-ndjson;charset=utf-8", body);
+      showToast(`Exported ${records.length} JSONL records to ${fn}.`, "success");
+      return true;
+    }
+
+    function exportManifestFile() {
+      if (!currentDataset.summary) return false;
+      const manifest = {
+        ...currentDataset.summary,
+        features: EXPORT_COLS
+      };
+      const fn = `meteo_session_${fileStamp()}_manifest.json`;
+      triggerBlobDownload(fn, "application/json;charset=utf-8", JSON.stringify(manifest, null, 2));
+      showToast(`Exported provenance manifest ${fn}.`, "success");
+      return true;
+    }
+
+    // ---------------- WEB SERIAL TRANSPORT ----------------
+    function setUsbUiEnabled(connected) {
+      const badge = document.getElementById("connBadge");
+      const label = document.getElementById("btnConnectLabel");
+      ["btnDownloadUsb", "btnStatus", "btnCommitNow", "btnOpenClearModal", "btnApplyInterval"].forEach(id => {
+        document.getElementById(id).disabled = !connected;
+      });
+      if (connected) {
+        badge.textContent = "USB Connected";
+        badge.className = "ml-2 px-2.5 py-0.5 text-xs font-medium rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/40";
+        label.textContent = "Disconnect USB";
+      } else {
+        badge.textContent = "Offline / Preview Mode";
+        badge.className = "ml-2 px-2.5 py-0.5 text-xs font-medium rounded-full bg-slate-800 text-slate-300 border border-slate-700";
+        label.textContent = "Connect Arduino USB";
+      }
+    }
+
+    async function sendSerialLine(cmd) {
+      if (!serialPort || !serialPort.writable) throw new Error("Serial port not writable.");
+      const writer = serialPort.writable.getWriter();
+      try {
+        await writer.write(new TextEncoder().encode(cmd + "\n"));
+      } finally {
+        writer.releaseLock();
+      }
+    }
+
+    function waitForSerialPredicate(predicate, timeoutMs = 6000) {
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          lineListeners = lineListeners.filter(l => l !== onLine);
+          reject(new Error("Serial response timeout from Arduino."));
+        }, timeoutMs);
+        function onLine(line) {
+          if (predicate(line)) {
+            clearTimeout(timer);
+            lineListeners = lineListeners.filter(l => l !== onLine);
+            resolve(line);
+          }
+        }
+        lineListeners.push(onLine);
+      });
+    }
+
+    async function startSerialReadLoop() {
+      const decoder = new TextDecoder();
+      while (serialPort && serialPort.readable) {
+        serialReader = serialPort.readable.getReader();
+        try {
+          while (true) {
+            const { value, done } = await serialReader.read();
+            if (done) break;
+            if (value) {
+              rxLineBuffer += decoder.decode(value, { stream: true });
+              let nl;
+              while ((nl = rxLineBuffer.indexOf("\n")) >= 0) {
+                const line = rxLineBuffer.slice(0, nl).trim();
+                rxLineBuffer = rxLineBuffer.slice(nl + 1);
+                if (line) {
+                  lineListeners.slice().forEach(fn => fn(line));
+                }
+              }
+            }
+          }
+        } catch (_) {
+          break;
+        } finally {
+          if (serialReader) {
+            try { serialReader.releaseLock(); } catch (_) {}
+            serialReader = null;
+          }
+        }
+      }
+    }
+
+    async function toggleUsbConnection() {
+      if (serialPort) {
+        try {
+          if (serialReader) await serialReader.cancel();
+          await serialPort.close();
+        } catch (_) {}
+        serialPort = null;
+        setUsbUiEnabled(false);
+        showToast("Disconnected from Arduino Uno USB.", "info");
+        return;
+      }
+
+      if (!("serial" in navigator)) {
+        showToast("Direct Web Serial requires Chrome/Edge served via localhost (run 'python3 download_weather_data.py --serve') or HTTPS. You can also paste any Serial Monitor DUMP below.", "error");
+        return;
+      }
+
+      try {
+        const baudRate = parseInt(document.getElementById("baudSelect").value, 10);
+        serialPort = await navigator.serial.requestPort();
+        await serialPort.open({ baudRate });
+        setUsbUiEnabled(true);
+        startSerialReadLoop();
+        showToast("Waiting for Arduino Uno DTR boot handshake...", "info");
+        try {
+          const readyLine = await waitForSerialPredicate(l => l.startsWith("#READY") || l.startsWith("#STATUS"), 4200);
+          showToast(`Connected: ${readyLine}`, "success");
+        } catch (_) {
+          await sendSerialLine("STATUS");
+          const st = await waitForSerialPredicate(l => l.startsWith("#STATUS"), 2500);
+          showToast(`Connected: ${st}`, "success");
+        }
+      } catch (err) {
+        serialPort = null;
+        setUsbUiEnabled(false);
+        showToast(`USB connection cancelled or blocked: ${err.message || err}`, "error");
+      }
+    }
+
+    async function pullEepromAndExport() {
+      if (!serialPort) return;
+      try {
+        const dlAnchor = new Date();
+        document.getElementById("anchorTimeInput").value = toDatetimeLocalValue(dlAnchor);
+        const captured = [];
+        const collector = (line) => captured.push(line);
+        lineListeners.push(collector);
+
+        showToast("Downloading EEPROM records over USB...", "info");
+        await sendSerialLine("DUMP");
+        try {
+          await waitForSerialPredicate(l => l.startsWith("#END_DUMP,"), 9000);
+        } finally {
+          lineListeners = lineListeners.filter(l => l !== collector);
+        }
+
+        const rawDump = captured.join("\n");
+        document.getElementById("dumpTextarea").value = rawDump;
+        currentDataset = parseDumpText(rawDump, dlAnchor);
+        renderAll();
+
+        if (currentDataset.records.length === 0) {
+          showToast("Arduino EEPROM currently contains 0 stored records.", "info");
+          return;
+        }
+
+        exportCsvFile();
+        exportJsonlFile();
+        exportManifestFile();
+
+        if (document.getElementById("chkAutoClear").checked) {
+          await sendSerialLine("CLEAR");
+          const clr = await waitForSerialPredicate(l => l.startsWith("#CLEARED"), 3500);
+          showToast(`Exported ${currentDataset.records.length} records and cleared Arduino EEPROM (${clr}).`, "success");
+        }
+      } catch (err) {
+        showToast(`Download error: ${err.message || err}`, "error");
+      }
+    }
+
+    // ---------------- EVENT LISTENERS ----------------
+    window.addEventListener("DOMContentLoaded", () => {
+      if (window.lucide) window.lucide.createIcons();
+
+      const updateClock = () => {
+        document.getElementById("clockReadout").textContent = formatLocalIso(new Date());
+      };
+      updateClock();
+      setInterval(updateClock, 1000);
+
+      const now = new Date();
+      document.getElementById("anchorTimeInput").value = toDatetimeLocalValue(now);
+
+      const baseline = generateBaselineDump();
+      document.getElementById("dumpTextarea").value = baseline;
+      currentDataset = parseDumpText(baseline, now);
+      renderAll();
+
+      // Tabs
+      const tabTable = document.getElementById("tabBtnTable");
+      const tabDump = document.getElementById("tabBtnDump");
+      const panelTable = document.getElementById("panelTable");
+      const panelDump = document.getElementById("panelDump");
+
+      tabTable.addEventListener("click", () => {
+        panelTable.classList.remove("hidden");
+        panelDump.classList.add("hidden");
+        tabTable.className = "px-3.5 py-2 text-xs font-semibold border-b-2 border-sky-400 text-sky-400";
+        tabDump.className = "px-3.5 py-2 text-xs font-semibold border-b-2 border-transparent text-slate-400 hover:text-slate-200";
+      });
+
+      tabDump.addEventListener("click", () => {
+        panelDump.classList.remove("hidden");
+        panelTable.classList.add("hidden");
+        tabDump.className = "px-3.5 py-2 text-xs font-semibold border-b-2 border-sky-400 text-sky-400";
+        tabTable.className = "px-3.5 py-2 text-xs font-semibold border-b-2 border-transparent text-slate-400 hover:text-slate-200";
+      });
+
+      // Buttons
+      document.getElementById("btnConnect").addEventListener("click", toggleUsbConnection);
+      document.getElementById("btnDownloadUsb").addEventListener("click", pullEepromAndExport);
+
+      document.getElementById("btnStatus").addEventListener("click", async () => {
+        try {
+          await sendSerialLine("STATUS");
+          const st = await waitForSerialPredicate(l => l.startsWith("#STATUS"), 2500);
+          showToast(st, "info");
+        } catch (e) { showToast(e.message, "error"); }
+      });
+
+      document.getElementById("btnCommitNow").addEventListener("click", async () => {
+        try {
+          await sendSerialLine("COMMIT_NOW");
+          const res = await waitForSerialPredicate(l => l.startsWith("#COMMITTED"), 3000);
+          showToast(`Sample committed to EEPROM: ${res}`, "success");
+        } catch (e) { showToast(e.message, "error"); }
+      });
+
+      document.getElementById("btnApplyInterval").addEventListener("click", async () => {
+        try {
+          const sec = document.getElementById("intervalSelect").value;
+          await sendSerialLine(`INTERVAL ${sec}`);
+          const res = await waitForSerialPredicate(l => l.startsWith("#INTERVAL_SET"), 3000);
+          showToast(`Sampling interval updated (buffer reset for uniform timestamps): ${res}`, "success");
+        } catch (e) { showToast(e.message, "error"); }
+      });
+
+      // Modal for Clear EEPROM
+      const modal = document.getElementById("clearModal");
+      document.getElementById("btnOpenClearModal").addEventListener("click", () => modal.classList.remove("hidden"));
+      document.getElementById("btnCancelClear").addEventListener("click", () => modal.classList.add("hidden"));
+      document.getElementById("btnConfirmClear").addEventListener("click", async () => {
+        modal.classList.add("hidden");
+        try {
+          await sendSerialLine("CLEAR");
+          const res = await waitForSerialPredicate(l => l.startsWith("#CLEARED"), 3500);
+          showToast(`Arduino EEPROM erased: ${res}`, "success");
+        } catch (e) { showToast(e.message, "error"); }
+      });
+
+      // Timestamp re-inference
+      document.getElementById("btnSnapNow").addEventListener("click", () => {
+        const d = new Date();
+        document.getElementById("anchorTimeInput").value = toDatetimeLocalValue(d);
+        if (currentDataset.rawDump) {
+          currentDataset = parseDumpText(currentDataset.rawDump, d);
+          renderAll();
+          showToast("Re-inferred all sample timestamps from current laptop clock.", "success");
+        }
+      });
+
+      document.getElementById("btnRecomputeTime").addEventListener("click", () => {
+        const val = document.getElementById("anchorTimeInput").value;
+        const d = val ? new Date(val) : new Date();
+        if (isNaN(d.getTime())) { showToast("Invalid reference date/time.", "error"); return; }
+        if (currentDataset.rawDump) {
+          currentDataset = parseDumpText(currentDataset.rawDump, d);
+          renderAll();
+          showToast(`Re-inferred timestamps anchored to ${formatLocalIso(d)}.`, "success");
+        }
+      });
+
+      // Offline Paste Dump actions
+      document.getElementById("btnParseDump").addEventListener("click", () => {
+        try {
+          const text = document.getElementById("dumpTextarea").value;
+          const val = document.getElementById("anchorTimeInput").value;
+          const anchor = (val && !isNaN(new Date(val).getTime())) ? new Date(val) : new Date();
+          currentDataset = parseDumpText(text, anchor);
+          renderAll();
+          tabTable.click();
+          showToast(`Verified CRC-16 (${currentDataset.summary.stream_crc16}) and inferred timestamps for ${currentDataset.records.length} records.`, "success");
+        } catch (err) {
+          showToast(err.message || String(err), "error");
+        }
+      });
+
+      document.getElementById("btnLoadDemo").addEventListener("click", () => {
+        const demo = generateBaselineDump();
+        document.getElementById("dumpTextarea").value = demo;
+        const nowAnchor = new Date();
+        document.getElementById("anchorTimeInput").value = toDatetimeLocalValue(nowAnchor);
+        currentDataset = parseDumpText(demo, nowAnchor);
+        renderAll();
+        showToast("Loaded verified bench baseline dump.", "info");
+      });
+
+      // Export buttons
+      document.getElementById("btnExportCsv").addEventListener("click", exportCsvFile);
+      document.getElementById("btnExportJsonl").addEventListener("click", exportJsonlFile);
+      document.getElementById("btnExportManifest").addEventListener("click", exportManifestFile);
+    });
+  </script>
+</body>
+</html>

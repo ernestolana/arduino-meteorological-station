@@ -1,0 +1,17 @@
+# Compiled binaries & build folders
+build/
+*.hex
+*.elf
+*.bin
+*.o
+*.out
+tests/certify_firmware
+
+# Arduino & Editor metadata
+.arduino/
+.vscode/
+.idea/
+
+# OS files
+.DS_Store
+Thumbs.db

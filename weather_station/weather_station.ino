@@ -1,6 +1,6 @@
 /*
  * ============================================================================
- *  ARDUINO UNO METEOROLOGICAL STATION v2.0 (NON-VOLATILE AI DATA LOGGER)
+ *  ARDUINO UNO METEOROLOGICAL STATION v2.1 (NON-VOLATILE AI DATA LOGGER)
  *  Target Board : Arduino Uno R3 (ATmega328P, 5V, 16 MHz, 1024-Byte EEPROM)
  *  Display      : TS1620A-17 (ST7066U / HD44780 16x2 Parallel LCD, 4-bit mode)
  *  Sensors      : 1) LM35 Analog Precision Temperature Sensor (A0, optional)
@@ -8,13 +8,15 @@
  *                 3) 5mm CdS Photoresistor / LDR (A1 + 10 kOhm pull-down)
  *                 4) LT1893 5mm 860nm NPN IR Phototransistor (A2 + 10 kOhm load)
  *
- *  v2.0 Storage & Transfer Architecture:
- *    - Anti-aliased 2-second sub-sampling boxcar accumulator in SRAM
- *    - Wear-leveled 144-record circular ring buffer in non-volatile EEPROM
- *      (16-byte config + 144 x 7-byte bit-packed records = 1024 bytes exact;
- *       3-generation slot tags eliminate fixed-header write hotspots)
- *    - Default 300 s (5 min) commit interval => 12.0 hours continuous storage
- *      (configurable 10..3600 s; e.g., 600 s = 24.0 hours full diurnal cycle)
+ *  v2.1 Reliability & Storage Architecture:
+ *    - Reset-proof .noinit SRAM timer & boxcar accumulator (protected by
+ *      CRC-16/CCITT) so pressing the onboard RESET button to skip LCD screens
+ *      or opening USB Serial Monitor (DTR reset) NEVER resets the logging
+ *      countdown or discards accumulated sub-samples.
+ *    - Immediate initial baseline record after 10 s stabilization whenever
+ *      EEPROM buffer is empty (0/144 -> 1/144 in 10 s), followed by uniform
+ *      300 s (5 min) anti-aliased interval commits across 144 records (12.0 h).
+ *    - Live countdown ("Nxt: 284s") displayed on LCD Screen 5/5.
  *    - Framed CRC-16/CCITT USB Serial protocol (115200 baud):
  *      STATUS | DUMP | CLEAR | COMMIT_NOW | INTERVAL <sec> | HELP
  * ============================================================================
@@ -33,6 +35,7 @@
 #define USE_LM35 1
 
 const uint16_t DEFAULT_LOG_INTERVAL_SEC = 300U;   // 300 s (5 min) => 12.0 h across 144 records
+const uint16_t INITIAL_WARMUP_SEC       = 10U;    // Commit Record #1 after 10 s when buffer is empty
 const unsigned long SCREEN_INTERVAL_MS  = 10000UL; // 10 s LCD screen rotation
 const unsigned long SENSOR_SAMPLE_MS    = 2000UL;  // 2 s sub-sampling & live LCD refresh
 const unsigned long DEBOUNCE_MS         = 50UL;    // Pin D2 button debounce
@@ -76,15 +79,34 @@ const uint8_t  MAX_RECORDS       = 144U;
 const uint32_t CFG_MAGIC         = 0x57534C32UL; // "WSL2"
 const uint8_t  SLOT_EMPTY_TAG    = 0xFFU;
 
-// ---------------- WARM-RESET SKIP STATE (.noinit) ---
+// ---------------- WARM-RESET PERSISTENT SRAM (.noinit) ---
+// Survives onboard RESET button screen skips and USB Serial DTR auto-resets!
 struct NoInitNavState {
   uint32_t magic;
   uint8_t  screenIndex;
   uint8_t  checksum;
 };
 
+struct NoInitLoggerState {
+  uint32_t magic;
+  uint16_t elapsedSec;      // Seconds accumulated in current logging window
+  uint16_t subCount;        // Number of 2s sub-samples accumulated
+  uint16_t dhtValidCount;
+  float    sumVccMv;
+  float    sumLm35C;
+  float    sumDhtHum;
+  float    sumDhtTemp;
+  uint32_t sumLdrAdc;
+  uint32_t sumIrNormAdc;
+  uint8_t  anyIrSat;
+  uint16_t crc16;
+};
+
 const uint32_t NAV_MAGIC = 0x57535432UL; // "WST2"
-__attribute__((section(".noinit"))) NoInitNavState navState;
+const uint32_t LOG_MAGIC = 0x4C475332UL; // "LGS2"
+
+__attribute__((section(".noinit"))) NoInitNavState    navState;
+__attribute__((section(".noinit"))) NoInitLoggerState logState;
 
 // ---------------- OBJECTS & RUNTIME STATE -----------
 LiquidCrystal lcd(PIN_LCD_RS, PIN_LCD_E, PIN_LCD_D4, PIN_LCD_D5, PIN_LCD_D6, PIN_LCD_D7);
@@ -115,19 +137,6 @@ struct WeatherReadings {
   const char* irLabel;
 };
 
-// Boxcar anti-aliasing accumulator across each logging interval
-struct WindowAccumulator {
-  uint16_t subCount;
-  uint16_t dhtValidCount;
-  float    sumVccMv;
-  float    sumLm35C;
-  float    sumDhtHum;
-  float    sumDhtTemp;
-  uint32_t sumLdrAdc;
-  uint32_t sumIrNormAdc;
-  bool     anyIrSat;
-};
-
 struct UnpackedRecord {
   uint16_t lm35DeciC;  // 0..1022 => -10.0..+92.2 C; 1023 = disabled/NaN
   uint8_t  dhtRhPct;   // 0..100%; 127 = invalid/NaN
@@ -135,21 +144,19 @@ struct UnpackedRecord {
   uint16_t ldrAdc;     // 0..1023
   uint16_t irNormAdc;  // 0..1023 normalized to 5000 mV full scale
   bool     irSat;      // true if saturated during interval
-  uint16_t vccMv;      // 4400..5150 mV in 50 mV steps
+  uint16_t vccMv;      // 4500..5250 mV in 50 mV steps
 };
 
-WeatherReadings   currentData;
-WindowAccumulator winAcc;
+WeatherReadings currentData;
 
 uint16_t logIntervalSec     = DEFAULT_LOG_INTERVAL_SEC;
 uint8_t  ringOldestSlot     = 0;
 uint8_t  ringNextSlot       = 0;
 uint8_t  ringValidCount     = 0;
-uint8_t  ringActiveGen      = 1; // Cycles 1 -> 2 -> 3 -> 1
+uint8_t  ringActiveGen      = 1;
 
 unsigned long lastScreenSwitchMs = 0;
 unsigned long lastSensorSampleMs = 0;
-unsigned long lastLogCommitMs    = 0;
 bool lastBtnState                = HIGH;
 bool stableBtnState              = HIGH;
 unsigned long lastDebounceMs     = 0;
@@ -167,6 +174,14 @@ uint16_t crc16Update(uint16_t crc, uint8_t data) {
   return crc;
 }
 
+uint16_t crc16Bytes(const uint8_t* buf, size_t len) {
+  uint16_t crc = 0xFFFFU;
+  for (size_t i = 0; i < len; i++) {
+    crc = crc16Update(crc, buf[i]);
+  }
+  return crc;
+}
+
 uint16_t crc16String(const char* s) {
   uint16_t crc = 0xFFFFU;
   while (*s) {
@@ -174,6 +189,43 @@ uint16_t crc16String(const char* s) {
     s++;
   }
   return crc;
+}
+
+// ---------------- .NOINIT LOGGER STATE HELPERS ------
+uint16_t computeLogStateCrc(const NoInitLoggerState& st) {
+  const uint8_t* raw = (const uint8_t*)&st;
+  size_t payloadLen = sizeof(NoInitLoggerState) - sizeof(uint16_t);
+  return crc16Bytes(raw, payloadLen);
+}
+
+void sealLogState() {
+  logState.magic = LOG_MAGIC;
+  logState.crc16 = computeLogStateCrc(logState);
+}
+
+void resetLogState() {
+  memset(&logState, 0, sizeof(logState));
+  sealLogState();
+}
+
+bool isLogStateValid() {
+  if (logState.magic != LOG_MAGIC) return false;
+  if (logState.crc16 != computeLogStateCrc(logState)) return false;
+  if (logState.elapsedSec > 7200U || logState.subCount > 3600U) return false;
+  return true;
+}
+
+uint16_t activeTargetWindowSec() {
+  // Commit Record #1 after 10 s stabilization when EEPROM is empty, then use logIntervalSec
+  if (ringValidCount == 0U) {
+    return (logIntervalSec < INITIAL_WARMUP_SEC) ? logIntervalSec : INITIAL_WARMUP_SEC;
+  }
+  return logIntervalSec;
+}
+
+uint16_t secondsUntilNextCommit() {
+  uint16_t target = activeTargetWindowSec();
+  return (logState.elapsedSec < target) ? (uint16_t)(target - logState.elapsedSec) : 0U;
 }
 
 // ---------------- EEPROM WEAR-LEVELED STORAGE -------
@@ -188,8 +240,7 @@ void writeConfigToEeprom(uint16_t intervalSec) {
   raw[4] = (uint8_t)(intervalSec & 0xFFU);
   raw[5] = (uint8_t)((intervalSec >> 8) & 0xFFU);
 
-  uint16_t crc = 0xFFFFU;
-  for (uint8_t i = 0; i < 14; i++) crc = crc16Update(crc, raw[i]);
+  uint16_t crc = crc16Bytes(raw, 14);
   raw[14] = (uint8_t)(crc & 0xFFU);
   raw[15] = (uint8_t)((crc >> 8) & 0xFFU);
 
@@ -208,8 +259,7 @@ bool loadConfigFromEeprom() {
                    ((uint32_t)raw[3] << 24);
   if (magic != CFG_MAGIC) return false;
 
-  uint16_t crc = 0xFFFFU;
-  for (uint8_t i = 0; i < 14; i++) crc = crc16Update(crc, raw[i]);
+  uint16_t crc = crc16Bytes(raw, 14);
   uint16_t storedCrc = (uint16_t)raw[14] | ((uint16_t)raw[15] << 8);
   if (crc != storedCrc) return false;
 
@@ -223,7 +273,16 @@ uint8_t nextGenTag(uint8_t g) {
   return (g >= 3U) ? 1U : (uint8_t)(g + 1U);
 }
 
-// Reconstruct ring buffer pointers purely from per-slot 3-phase generation tags
+void clearEepromRing() {
+  for (uint8_t i = 0; i < MAX_RECORDS; i++) {
+    EEPROM.update(EEPROM_RING_ADDR + (uint16_t)i * RECORD_SIZE_BYTES + 6U, SLOT_EMPTY_TAG);
+  }
+  ringOldestSlot = 0;
+  ringNextSlot   = 0;
+  ringValidCount = 0;
+  ringActiveGen  = 1;
+}
+
 void scanEepromRing() {
   uint8_t tags[MAX_RECORDS];
   uint8_t validSlots = 0;
@@ -245,7 +304,6 @@ void scanEepromRing() {
     return;
   }
 
-  // Partial buffer before first wrap: slots 0..(k-1) valid, k..143 empty
   if (validSlots < MAX_RECORDS) {
     uint8_t k = 0;
     while (k < MAX_RECORDS && tags[k] != SLOT_EMPTY_TAG) k++;
@@ -256,11 +314,9 @@ void scanEepromRing() {
     return;
   }
 
-  // Full buffer (144 records): locate cyclic step where newer gen meets older gen
   ringValidCount = MAX_RECORDS;
   for (uint8_t i = 1; i < MAX_RECORDS; i++) {
     if (tags[i] != tags[i - 1]) {
-      // Slot i-1 has newer generation, slot i is the oldest surviving slot
       ringOldestSlot = i;
       ringNextSlot   = i;
       ringActiveGen  = tags[i - 1];
@@ -268,26 +324,15 @@ void scanEepromRing() {
     }
   }
 
-  // All 144 tags identical => most recent write filled slot 143; wrap to slot 0 with next gen
   ringOldestSlot = 0;
   ringNextSlot   = 0;
   ringActiveGen  = nextGenTag(tags[MAX_RECORDS - 1]);
 }
 
-void clearEepromRing() {
-  for (uint8_t i = 0; i < MAX_RECORDS; i++) {
-    EEPROM.update(EEPROM_RING_ADDR + (uint16_t)i * RECORD_SIZE_BYTES + 6U, SLOT_EMPTY_TAG);
-  }
-  ringOldestSlot = 0;
-  ringNextSlot   = 0;
-  ringValidCount = 0;
-  ringActiveGen  = 1;
-}
-
 void packRecordBytes(const UnpackedRecord& rec, uint8_t out6[6]) {
   uint8_t vccCode = 0;
-  if (rec.vccMv > 4400U) {
-    uint16_t diff = rec.vccMv - 4400U;
+  if (rec.vccMv > 4500U) {
+    uint16_t diff = rec.vccMv - 4500U;
     uint16_t step = (diff + 25U) / 50U;
     vccCode = (step > 15U) ? 15U : (uint8_t)step;
   }
@@ -318,42 +363,40 @@ void unpackRecordBytes(const uint8_t in6[6], UnpackedRecord& rec) {
   rec.irNormAdc = (uint16_t)((bits >> 33) & 0x3FFULL);
   rec.irSat     = (((bits >> 43) & 0x01ULL) != 0ULL);
   uint8_t vccCode = (uint8_t)((bits >> 44) & 0x0FULL);
-  rec.vccMv     = (uint16_t)(4400U + (uint16_t)vccCode * 50U);
+  rec.vccMv     = (uint16_t)(4500U + (uint16_t)vccCode * 50U);
 }
 
-void resetAccumulator() {
-  memset(&winAcc, 0, sizeof(winAcc));
-}
-
-void accumulateSubSample() {
-  winAcc.subCount++;
-  winAcc.sumVccMv += currentData.vccMv;
+void accumulateSubSample(uint16_t dtSec) {
+  logState.elapsedSec = (uint16_t)(logState.elapsedSec + dtSec);
+  logState.subCount++;
+  logState.sumVccMv += currentData.vccMv;
 #if USE_LM35
-  winAcc.sumLm35C += currentData.lm35TempC;
+  logState.sumLm35C += currentData.lm35TempC;
 #endif
   if (currentData.dhtValid) {
-    winAcc.dhtValidCount++;
-    winAcc.sumDhtHum  += currentData.dhtHumPct;
-    winAcc.sumDhtTemp += currentData.dhtTempC;
+    logState.dhtValidCount++;
+    logState.sumDhtHum  += currentData.dhtHumPct;
+    logState.sumDhtTemp += currentData.dhtTempC;
   }
-  winAcc.sumLdrAdc    += currentData.ldrAdc;
-  winAcc.sumIrNormAdc += currentData.irNorm5vAdc;
-  if (currentData.irSaturated) winAcc.anyIrSat = true;
+  logState.sumLdrAdc    += currentData.ldrAdc;
+  logState.sumIrNormAdc += currentData.irNorm5vAdc;
+  if (currentData.irSaturated) logState.anyIrSat = 1U;
+  sealLogState();
 }
 
 void commitWindowToEeprom() {
-  if (winAcc.subCount == 0U) {
-    accumulateSubSample();
+  if (logState.subCount == 0U) {
+    accumulateSubSample(0U);
   }
 
   UnpackedRecord rec;
-  float meanVcc = winAcc.sumVccMv / (float)winAcc.subCount;
-  if (meanVcc < 4400.0f) meanVcc = 4400.0f;
-  if (meanVcc > 5150.0f) meanVcc = 5150.0f;
+  float meanVcc = logState.sumVccMv / (float)logState.subCount;
+  if (meanVcc < 4500.0f) meanVcc = 4500.0f;
+  if (meanVcc > 5250.0f) meanVcc = 5250.0f;
   rec.vccMv = (uint16_t)(meanVcc + 0.5f);
 
 #if USE_LM35
-  float meanLm35 = winAcc.sumLm35C / (float)winAcc.subCount;
+  float meanLm35 = logState.sumLm35C / (float)logState.subCount;
   float shifted = (meanLm35 + 10.0f) * 10.0f;
   if (shifted < 0.0f)    shifted = 0.0f;
   if (shifted > 1022.0f) shifted = 1022.0f;
@@ -362,9 +405,9 @@ void commitWindowToEeprom() {
   rec.lm35DeciC = 1023U;
 #endif
 
-  if (winAcc.dhtValidCount > 0U) {
-    float meanRh = winAcc.sumDhtHum / (float)winAcc.dhtValidCount;
-    float meanDt = winAcc.sumDhtTemp / (float)winAcc.dhtValidCount;
+  if (logState.dhtValidCount > 0U) {
+    float meanRh = logState.sumDhtHum / (float)logState.dhtValidCount;
+    float meanDt = logState.sumDhtTemp / (float)logState.dhtValidCount;
     if (meanRh < 0.0f)   meanRh = 0.0f;
     if (meanRh > 100.0f) meanRh = 100.0f;
     if (meanDt < 0.0f)   meanDt = 0.0f;
@@ -376,17 +419,16 @@ void commitWindowToEeprom() {
     rec.dhtTempC = 63U;
   }
 
-  rec.ldrAdc    = (uint16_t)((winAcc.sumLdrAdc + (winAcc.subCount / 2U)) / winAcc.subCount);
-  rec.irNormAdc = (uint16_t)((winAcc.sumIrNormAdc + (winAcc.subCount / 2U)) / winAcc.subCount);
+  rec.ldrAdc    = (uint16_t)((logState.sumLdrAdc + (logState.subCount / 2U)) / logState.subCount);
+  rec.irNormAdc = (uint16_t)((logState.sumIrNormAdc + (logState.subCount / 2U)) / logState.subCount);
   if (rec.ldrAdc > 1023U)    rec.ldrAdc = 1023U;
   if (rec.irNormAdc > 1023U) rec.irNormAdc = 1023U;
-  rec.irSat = winAcc.anyIrSat;
+  rec.irSat = (logState.anyIrSat != 0U);
 
   uint8_t packed[6];
   packRecordBytes(rec, packed);
 
   uint16_t baseAddr = EEPROM_RING_ADDR + (uint16_t)ringNextSlot * RECORD_SIZE_BYTES;
-  // Invalidate tag first for atomic power-loss safety, write payload, then seal tag
   EEPROM.update(baseAddr + 6U, SLOT_EMPTY_TAG);
   for (uint8_t b = 0; b < 6U; b++) {
     EEPROM.update(baseAddr + b, packed[b]);
@@ -409,7 +451,7 @@ void commitWindowToEeprom() {
     ringOldestSlot = ringNextSlot;
   }
 
-  resetAccumulator();
+  resetLogState();
 }
 
 // ---------------- SENSOR & LCD FUNCTIONS ------------
@@ -473,7 +515,7 @@ const char* classifyIrLevel(float wm2, bool saturated) {
   return "HIGH";
 }
 
-void sampleAllSensors() {
+void sampleAllSensors(bool accumulateWindow, uint16_t dtSec) {
   currentData.vccMv = readSupplyMillivolts();
 
 #if USE_LM35
@@ -538,7 +580,9 @@ void sampleAllSensors() {
   currentData.irIrradianceWm2 = (irMa / IR_RESP_MA_PER_MW_CM2) * 10.0f;
   currentData.irLabel = classifyIrLevel(currentData.irIrradianceWm2, currentData.irSaturated);
 
-  accumulateSubSample();
+  if (accumulateWindow) {
+    accumulateSubSample(dtSec);
+  }
 }
 
 void printLcdRow(uint8_t row, const char* text) {
@@ -620,9 +664,10 @@ void renderCurrentScreen() {
     }
 
     default: {
-      // Screen 5: Non-Volatile Data Logger Status
+      // Screen 5: Non-Volatile Data Logger Status + Live Ticking Countdown
+      uint16_t remSec = secondsUntilNextCommit();
       snprintf(row0, sizeof(row0), "Log:%3u/%3u recs", ringValidCount, MAX_RECORDS);
-      snprintf(row1, sizeof(row1), "Int:%4us    %u/%u", logIntervalSec, badgeNum, NUM_SCREENS);
+      snprintf(row1, sizeof(row1), "Nxt:%4us    %u/%u", remSec, badgeNum, NUM_SCREENS);
       break;
     }
   }
@@ -634,10 +679,9 @@ void renderCurrentScreen() {
 // ---------------- SERIAL COMMAND INTERFACE ----------
 
 void sendStatusLine(const char* prefix) {
-  unsigned long elapsedSec = (millis() - lastLogCommitMs) / 1000UL;
-  uint16_t remSec = (elapsedSec < logIntervalSec) ? (uint16_t)(logIntervalSec - elapsedSec) : 0U;
+  uint16_t remSec = secondsUntilNextCommit();
   Serial.print(prefix);
-  Serial.print(F(",fw=2.0,records="));
+  Serial.print(F(",fw=2.1,records="));
   Serial.print(ringValidCount);
   Serial.print(F(",capacity="));
   Serial.print(MAX_RECORDS);
@@ -645,6 +689,8 @@ void sendStatusLine(const char* prefix) {
   Serial.print(logIntervalSec);
   Serial.print(F(",next_commit_s="));
   Serial.print(remSec);
+  Serial.print(F(",age_s="));
+  Serial.print((ringValidCount > 0U) ? logState.elapsedSec : 0U);
   Serial.print(F(",lm35="));
   Serial.print(USE_LM35);
   Serial.print(F(",vcc_mv="));
@@ -653,12 +699,14 @@ void sendStatusLine(const char* prefix) {
 
 void dumpEepromRecords() {
   Serial.println(F("#BEGIN_DUMP"));
-  Serial.print(F("#META,fw=2.0,records="));
+  Serial.print(F("#META,fw=2.1,records="));
   Serial.print(ringValidCount);
   Serial.print(F(",capacity="));
   Serial.print(MAX_RECORDS);
   Serial.print(F(",interval_s="));
   Serial.print(logIntervalSec);
+  Serial.print(F(",age_s="));
+  Serial.print((ringValidCount > 0U) ? logState.elapsedSec : 0U);
   Serial.print(F(",lm35_enabled="));
   Serial.print(USE_LM35);
   Serial.println(F(",ldr_fixed_ohms=10000,ldr_r10_ohms=15000,ldr_gamma=0.65,ir_load_ohms=10000,ir_resp=1.00"));
@@ -710,7 +758,7 @@ void dumpEepromRecords() {
     Serial.println(crcHex);
   }
 
-  char endLine[40];
+  char endLine[44];
   snprintf(endLine, sizeof(endLine), "#END_DUMP,records=%u,stream_crc16=%04X",
            ringValidCount, streamCrc);
   Serial.println(endLine);
@@ -723,15 +771,13 @@ void handleSerialCommand(const char* cmd) {
     dumpEepromRecords();
   } else if (strcmp(cmd, "CLEAR") == 0) {
     clearEepromRing();
-    resetAccumulator();
-    lastLogCommitMs = millis();
+    resetLogState();
     printLcdRow(0, "MEMORY CLEARED! ");
     printLcdRow(1, "Log:  0/144 recs");
     Serial.println(F("#CLEARED,records=0,capacity=144"));
   } else if (strcmp(cmd, "COMMIT_NOW") == 0) {
-    sampleAllSensors();
+    sampleAllSensors(true, 0U);
     commitWindowToEeprom();
-    lastLogCommitMs = millis();
     renderCurrentScreen();
     Serial.print(F("#COMMITTED,records="));
     Serial.print(ringValidCount);
@@ -742,10 +788,8 @@ void handleSerialCommand(const char* cmd) {
     if (sec >= 10L && sec <= 3600L) {
       logIntervalSec = (uint16_t)sec;
       writeConfigToEeprom(logIntervalSec);
-      // Clear previous records so uniform sampling period guarantees exact timestamp inference
       clearEepromRing();
-      resetAccumulator();
-      lastLogCommitMs = millis();
+      resetLogState();
       renderCurrentScreen();
       Serial.print(F("#INTERVAL_SET,interval_s="));
       Serial.print(logIntervalSec);
@@ -796,29 +840,34 @@ void setup() {
   if (!loadConfigFromEeprom()) {
     logIntervalSec = DEFAULT_LOG_INTERVAL_SEC;
     writeConfigToEeprom(logIntervalSec);
+    clearEepromRing();
   }
   scanEepromRing();
-  resetAccumulator();
+
+  // Preserve ongoing timer & accumulated sub-samples across RESET button presses and USB DTR resets!
+  if (!isLogStateValid()) {
+    resetLogState();
+  }
 
   lcd.begin(16, 2);
   lcd.createChar(1, DEGREE_GLYPH);
   dht.begin();
 
   if (!warmResetSkip) {
-    printLcdRow(0, "METEO LOGGER v2 ");
+    printLcdRow(0, "METEO LOGGER v21");
     char sub[17];
     snprintf(sub, sizeof(sub), "Stored:%3u/144  ", ringValidCount);
     printLcdRow(1, sub);
     delay(1000);
   }
 
-  sampleAllSensors();
+  // Sample sensors for immediate display without double-advancing elapsedSec on warm reset
+  sampleAllSensors(logState.subCount == 0U, 0U);
   renderCurrentScreen();
 
   unsigned long now  = millis();
   lastScreenSwitchMs = now;
   lastSensorSampleMs = now;
-  lastLogCommitMs    = now;
 
   sendStatusLine("#READY");
 }
@@ -845,17 +894,19 @@ void loop() {
   }
   lastBtnState = reading;
 
-  // 2. Anti-aliased 2-second sensor sub-sampling & live LCD refresh
+  // 2. Anti-aliased 2-second sensor sub-sampling & reset-proof timer advance
   if ((now - lastSensorSampleMs) >= SENSOR_SAMPLE_MS) {
+    uint16_t stepSec = (uint16_t)((now - lastSensorSampleMs) / 1000UL);
+    if (stepSec == 0U) stepSec = 2U;
     lastSensorSampleMs = now;
-    sampleAllSensors();
-    renderCurrentScreen();
-  }
 
-  // 3. Non-volatile EEPROM ring-buffer commit every logIntervalSec
-  if ((now - lastLogCommitMs) >= ((unsigned long)logIntervalSec * 1000UL)) {
-    lastLogCommitMs = now;
-    commitWindowToEeprom();
+    sampleAllSensors(true, stepSec);
+
+    // 3. Commit to non-volatile EEPROM when target window completes
+    //    (10 s initial baseline commit when buffer is empty, then uniform logIntervalSec)
+    if (logState.elapsedSec >= activeTargetWindowSec()) {
+      commitWindowToEeprom();
+    }
     renderCurrentScreen();
   }
 

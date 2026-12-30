@@ -1,4 +1,4 @@
-# Arduino Uno R3 Meteorological Station (v2.0)
+# Arduino Uno R3 Meteorological Station (v2.1)
 
 Firmware, non-volatile EEPROM ring-buffer logger, Web Serial and Python AI dataset downloader, wiring schematic, and C++17 verification tests for an Arduino Uno R3 meteorological station with a 16x2 character LCD.
 
@@ -33,9 +33,9 @@ Bench prototype running on a Wish Board WBP 306 breadboard, cycling every 10 sec
   </tr>
 </table>
 
-## v2.0 Non-Volatile Storage & AI Dataset Pipeline
+## v2.1 Non-Volatile Storage & AI Dataset Pipeline
 
-Version 2.0 turns the standalone Arduino Uno R3 (`1,024-byte` internal `EEPROM`, zero external SD hardware required) into an anti-aliased environmental data logger ready for machine learning training and evaluation:
+Version 2.1 turns the standalone Arduino Uno R3 (`1,024-byte` internal `EEPROM`, zero external SD hardware required) into an anti-aliased environmental data logger ready for machine learning training and evaluation:
 
 - **Two-Stage Anti-Aliased Sampling (`2 s` sub-sampling into `300 s` / `5 min` commits)**: Sensors are sampled every `2 seconds` (`0.5 Hz`) into a running SRAM boxcar accumulator and committed to non-volatile `EEPROM` every **`300 seconds` (`5 minutes`)** by default (configurable from `10 s` to `3600 s` live over USB).
 - **Wear-Leveled 144-Record Ring Buffer (`12.0 h` at `5 min`, `24.0 h` at `10 min`)**: Uses a `16-byte` config block plus **`144` records × `7 bytes`** (`1,008 bytes`, totaling `1,024 bytes` exact). Each record bit-packs `LM35` (`0.1 °C`), `DHT11` humidity (`1%`) and temperature (`1 °C`), `10-bit` `LDR` ADC, `Vcc`-normalized `10-bit` `IR` ADC, saturation flag, and `Vcc` into `48 bits`, paired with a `1-byte` 3-generation wrap tag (`1`, `2`, `3`, or `0xFF` empty) so zero fixed-address pointer bytes wear out (`>136 years` rated EEPROM endurance at `5-minute` logging).
@@ -43,9 +43,8 @@ Version 2.0 turns the standalone Arduino Uno R3 (`1,024-byte` internal `EEPROM`,
 
 ### Downloading Data & Clearing Arduino Memory
 
-1. **Automated Python CLI (`pyserial`)**:
+1. **Zero-Dependency Python CLI (Windows `COMx`, macOS, Linux — no `pip install` needed)**:
    ```bash
-   pip install pyserial
    python3 tools/download_weather_data.py --clear
    ```
    Optional flags: `--set-interval 600` (switches to `10-minute` / `24.0-hour` capacity), `--test-sample` (forces an immediate EEPROM commit for bench testing), or `--port COM3`.
@@ -64,7 +63,7 @@ Version 2.0 turns the standalone Arduino Uno R3 (`1,024-byte` internal `EEPROM`,
 ```text
 arduino-meteorological-station/
 ├── weather_station/
-│   └── weather_station.ino                  # v2.0 Arduino Uno R3 firmware + EEPROM logger
+│   └── weather_station.ino                  # v2.1 Arduino Uno R3 firmware + EEPROM logger
 ├── tools/
 │   ├── download_weather_data.py             # Cross-platform CLI downloader & localhost server
 │   └── weather_station_downloader.html      # Self-contained Web Serial & Paste-Dump AI Studio
